@@ -96,6 +96,7 @@ iproute2
 iw
 libstdc++
 lsblk
+ntfs-3g-progs
 openssh
 openssl
 partx
@@ -105,6 +106,7 @@ sfdisk
 tar
 tzdata
 util-linux
+wimlib
 wipefs
 wireless-tools
 wpa_supplicant
