@@ -171,10 +171,19 @@ tar -c -C /tmp/orig_ovl etc opt usr root | gzip -9n > /out/jumpos-nousb.apkovl.t
 # Make sure permissions are readable by HTTP server
 chmod 644 /out/initramfs-nousb-lts /out/grubx64.efi /out/jumpos-nousb.apkovl.tar.gz
 
+# Pack flat apks.tar.gz for GitHub Releases alongside directory-listed apks/
+if [ -d /out/apks ]; then
+    tar -czf /out/apks.tar.gz -C /out apks
+    chmod 644 /out/apks.tar.gz
+fi
+
 # Update SHA256SUMS (append/regenerate cleanly)
 cd /out
-sha256sum jumpos-v0.1.iso vmlinuz-lts initramfs-lts initramfs-nousb-lts modloop-lts grubx64.efi jumpos.apkovl.tar.gz jumpos-nousb.apkovl.tar.gz > SHA256SUMS
+SUM_FILES="jumpos-v0.1.iso vmlinuz-lts initramfs-lts initramfs-nousb-lts modloop-lts grubx64.efi jumpos.apkovl.tar.gz jumpos-nousb.apkovl.tar.gz"
+[ -f apks.tar.gz ] && SUM_FILES="$SUM_FILES apks.tar.gz"
+sha256sum $SUM_FILES > SHA256SUMS
 ls -lh /out/vmlinuz-lts /out/initramfs-nousb-lts /out/grubx64.efi /out/modloop-lts /out/jumpos-nousb.apkovl.tar.gz
+[ -f /out/apks.tar.gz ] && ls -lh /out/apks.tar.gz
 cat /out/SHA256SUMS
 '
 

@@ -222,7 +222,7 @@ def chat_completions(
     model: str,
     messages: List[Dict[str, Any]],
     tools: List[Dict[str, Any]],
-    timeout: int = 120,
+    timeout: int = 60,
 ) -> Dict[str, Any]:
     url = base_url.rstrip("/") + "/chat/completions"
     payload = {
@@ -413,7 +413,7 @@ def run_turn(
     api_key: str,
     model: str,
     ctl_bin: str,
-    timeout: int = 120,
+    timeout: int = 60,
     dry_run_only: bool = False,
     input_fn: Callable[[str], str] = input,
     llm_fn: Callable[..., Dict[str, Any]] = chat_completions,
@@ -542,6 +542,68 @@ def resolve_config(args: argparse.Namespace) -> Tuple[str, str, str]:
     return interactive_setup()
 
 
+def handle_slash_command(
+    user_input: str,
+    state: Dict[str, str],
+    input_fn: Callable[[str], str] = input,
+    getpass_fn: Callable[[str], str] = getpass.getpass,
+    setup_fn: Callable[[], Tuple[str, str, str]] = interactive_setup,
+) -> bool:
+    """Handle in-chat slash commands (/key, /model, /provider, /help).
+
+    Returns True if handled (caller should continue loop without calling LLM).
+    """
+    parts = user_input.strip().split(None, 1)
+    if not parts or not parts[0].startswith("/"):
+        return False
+    cmd = parts[0].lower()
+    arg = parts[1].strip() if len(parts) > 1 else ""
+
+    if cmd == "/help":
+        print(
+            "Commands:\n"
+            "  /key               Update API key without leaving chat (hidden input)\n"
+            "  /model [name]      Switch model name on the fly\n"
+            "  /provider          Re-run provider / endpoint / model / key setup\n"
+            "  exit / quit        Return to JumpOS menu\n"
+            f"Current endpoint: {state['base_url']} | Model: {state['model']} "
+            f"| API key: {'set' if state['api_key'] else 'none'}"
+        )
+        return True
+
+    if cmd == "/key":
+        new_key = getpass_fn("Enter new API key (leave empty to cancel): ").strip()
+        if new_key:
+            state["api_key"] = new_key
+            print("[config] API key updated.")
+        else:
+            print("[config] API key unchanged.")
+        return True
+
+    if cmd == "/model":
+        new_model = arg or input_fn(f"New model [{state['model']}]: ").strip()
+        if new_model:
+            state["model"] = new_model
+            print(f"[config] Model switched to: {state['model']}")
+        else:
+            print("[config] Model unchanged.")
+        return True
+
+    if cmd == "/provider":
+        try:
+            new_base, new_model, new_key = setup_fn()
+        except Exception as exc:
+            print(f"[config] Provider switch cancelled/failed: {exc}")
+            return True
+        state["base_url"] = new_base
+        state["model"] = new_model
+        state["api_key"] = new_key
+        print(f"[config] Switched to {state['base_url']} | Model: {state['model']}")
+        return True
+
+    return False
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="jumpos-agent",
@@ -551,7 +613,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--base-url", help="OpenAI-compatible API base URL (ending with /v1)")
     parser.add_argument("--model", help="Model name")
     parser.add_argument("--prompt", help="Path to PROMPT.md system prompt")
-    parser.add_argument("--timeout", type=int, default=120, help="HTTP timeout per LLM call (seconds)")
+    parser.add_argument("--timeout", type=int, default=60, help="HTTP timeout per LLM call (seconds)")
     parser.add_argument("--dry-run-only", action="store_true", help="Hard-block non-dry-run jumpos-ctl apply")
     parser.add_argument("-m", "--message", help="Send a single user message and exit")
     parser.add_argument("--version", action="version", version=f"jumpos-agent {VERSION}")
@@ -565,14 +627,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
+    state: Dict[str, str] = {"base_url": base_url, "model": model, "api_key": api_key}
     messages: List[Dict[str, Any]] = [{"role": "system", "content": system_prompt}]
 
     print("==============================================")
     print(f"  JumpOS AI Technician v{VERSION} (Python stdlib)")
-    print(f"  Endpoint : {base_url}")
-    print(f"  Model    : {model}")
+    print(f"  Endpoint : {state['base_url']}")
+    print(f"  Model    : {state['model']}")
     print(f"  Tools    : {', '.join(sorted(ALLOWED_TOOLS))}")
-    print("  Commands : type 'exit' or 'quit' to leave")
+    print("  Commands : /key | /model | /provider | /help | exit")
     print("==============================================")
 
     if args.message:
@@ -580,9 +643,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         try:
             reply, _ = run_turn(
                 messages=messages,
-                base_url=base_url,
-                api_key=api_key,
-                model=model,
+                base_url=state["base_url"],
+                api_key=state["api_key"],
+                model=state["model"],
                 ctl_bin=ctl_bin,
                 timeout=args.timeout,
                 dry_run_only=args.dry_run_only,
@@ -604,13 +667,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         if user_input.lower() in ("exit", "quit", "/exit", "/quit"):
             print("Goodbye!")
             return 0
+        if handle_slash_command(user_input, state):
+            continue
+        prev_len = len(messages)
         messages.append({"role": "user", "content": user_input})
         try:
             reply, _ = run_turn(
                 messages=messages,
-                base_url=base_url,
-                api_key=api_key,
-                model=model,
+                base_url=state["base_url"],
+                api_key=state["api_key"],
+                model=state["model"],
                 ctl_bin=ctl_bin,
                 timeout=args.timeout,
                 dry_run_only=args.dry_run_only,
@@ -618,8 +684,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"\nAI> {reply}")
         except Exception as exc:
             print(f"\nERROR: {exc}", file=sys.stderr)
-            # Remove failed user turn so user can retry cleanly
-            messages.pop()
+            print("Tip: type /key, /model, or /provider to switch without restarting.", file=sys.stderr)
+            # Roll back the entire failed turn (including any partial tool entries)
+            del messages[prev_len:]
 
 
 if __name__ == "__main__":

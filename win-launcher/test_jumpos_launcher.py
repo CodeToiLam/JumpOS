@@ -1,3 +1,6 @@
+import io
+import tarfile
+import tempfile
 import unittest
 import sys
 from pathlib import Path
@@ -69,6 +72,35 @@ class JumpOSLauncherTests(unittest.TestCase):
         self.assertIn("jumpos_nousb=1", cfg)
         self.assertIn("ntfs3", cfg)
         self.assertIn("modloop=JumpOS/modloop-lts", cfg)
+
+    def test_default_server_points_to_github_releases(self):
+        self.assertEqual(
+            jl.DEFAULT_SERVER,
+            "https://github.com/CodeToiLam/JumpOS/releases/latest/download",
+        )
+
+    def test_extract_apks_tar_safe_and_blocks_traversal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            good_tar = root / "apks.tar.gz"
+            with tarfile.open(good_tar, "w:gz") as tf:
+                data = b"repo\n"
+                info = tarfile.TarInfo("apks/.boot_repository")
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+            out = root / "dst"
+            out.mkdir()
+            jl.extract_apks_tar(good_tar, out)
+            self.assertTrue((out / "apks" / ".boot_repository").exists())
+
+            bad_tar = root / "bad.tar.gz"
+            with tarfile.open(bad_tar, "w:gz") as tf:
+                data = b"evil"
+                info = tarfile.TarInfo("../evil.txt")
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+            with self.assertRaises(RuntimeError):
+                jl.extract_apks_tar(bad_tar, out)
 
 
 if __name__ == "__main__":

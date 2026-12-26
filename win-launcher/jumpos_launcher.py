@@ -22,6 +22,7 @@ import shutil
 import string
 import subprocess
 import sys
+import tarfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -29,7 +30,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 VERSION = "0.1.0"
-DEFAULT_SERVER = "http://192.168.122.1:8000/releases/v0.1"
+DEFAULT_SERVER = "https://github.com/CodeToiLam/JumpOS/releases/latest/download"
 EFI_REL_DIR = Path("EFI") / "JumpOS"
 WIN_STAGE_DIR = Path("C:\\JumpOS")
 BCD_STATE_FILE = WIN_STAGE_DIR / ".bcd-entry-id"
@@ -320,12 +321,26 @@ def validate_checks(
         )
     if info["bitlocker_on"] is True and not ignore_bitlocker:
         errors.append(
-            "BitLocker is enabled or drive C: is encrypted. Suspend or decrypt BitLocker first "
-            "so Linux can read C:\\JumpOS\\modloop-lts."
+            "BitLocker is enabled or drive C: is encrypted. Fully decrypt C: first "
+            "(suspending Protection alone is not enough for Linux ntfs3 to read C:\\JumpOS\\modloop-lts)."
         )
     if int(info["c_free_bytes"]) < MIN_C_FREE_BYTES:
         errors.append(f"Insufficient free space on C: (need at least {human_bytes(MIN_C_FREE_BYTES)}).")
     return errors
+
+
+def extract_apks_tar(archive_path: Path, dst_root: Path) -> None:
+    """Safely extract apks.tar.gz containing apks/... into dst_root."""
+    root_resolved = dst_root.resolve()
+    with tarfile.open(archive_path, "r:gz") as tf:
+        for member in tf.getmembers():
+            rel = Path(member.name)
+            if rel.is_absolute() or ".." in rel.parts:
+                raise RuntimeError(f"Unsafe path inside {archive_path.name}: {member.name!r}")
+            target = (root_resolved / rel).resolve()
+            if target != root_resolved and root_resolved not in target.parents:
+                raise RuntimeError(f"Path escapes extraction directory: {member.name!r}")
+        tf.extractall(path=root_resolved)
 
 
 def stage_from_source(
@@ -382,6 +397,19 @@ def stage_from_source(
     download_file(f"{base}/initramfs-nousb-lts", esp_dir / "initramfs-lts", sums.get("initramfs-nousb-lts", ""))
     download_file(f"{base}/modloop-lts", WIN_STAGE_DIR / "modloop-lts", sums.get("modloop-lts", ""))
     download_file(f"{base}/jumpos-nousb.apkovl.tar.gz", WIN_STAGE_DIR / "jumpos.apkovl.tar.gz", sums.get("jumpos-nousb.apkovl.tar.gz", ""))
+
+    is_github_releases = "github.com/" in base.lower() and "/releases/" in base.lower()
+    if is_github_releases or "apks.tar.gz" in sums:
+        tar_dst = WIN_STAGE_DIR / "apks.tar.gz"
+        download_file(f"{base}/apks.tar.gz", tar_dst, sums.get("apks.tar.gz", ""))
+        if (WIN_STAGE_DIR / "apks").exists():
+            shutil.rmtree(WIN_STAGE_DIR / "apks")
+        extract_apks_tar(tar_dst, WIN_STAGE_DIR)
+        tar_dst.unlink(missing_ok=True)
+        if not (WIN_STAGE_DIR / "apks" / ".boot_repository").exists():
+            raise RuntimeError("Extracted apks.tar.gz is missing apks/.boot_repository.")
+        print(f"    OK: Extracted offline packages into {WIN_STAGE_DIR / 'apks'}")
+        return
 
     download_file(f"{base}/apks/.boot_repository", WIN_STAGE_DIR / "apks" / ".boot_repository")
     listing_html = fetch_text(f"{base}/apks/x86_64/")

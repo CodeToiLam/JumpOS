@@ -75,9 +75,9 @@ launch_opencode_free() {
     echo "[OpenCode] Loaded PROMPT.md -> AGENTS.md."
     echo "[OpenCode] Note: OpenCode exposes a general bash tool. Prefer jumpos-agent for strict tool sandboxing."
     cd "${JUMPOS_DIR}"
-    exec /root/.opencode/bin/opencode \
+    /root/.opencode/bin/opencode \
         --prompt "Hello! Please inspect this system and list available disks using jumpos-ctl, then ask me which disk I want to install Alpine Linux onto." \
-        -m "${OPENCODE_DEFAULT_MODEL}"
+        -m "${OPENCODE_DEFAULT_MODEL}" || true
 }
 
 print_banner() {

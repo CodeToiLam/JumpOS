@@ -138,6 +138,35 @@ class JumpOSAgentTests(unittest.TestCase):
         self.assertIn("JumpOS Technician", prompt)
         self.assertIn("jumpos_apply", prompt)
 
+    def test_default_timeout_is_60(self):
+        import inspect
+        self.assertEqual(inspect.signature(jumpos_agent.chat_completions).parameters["timeout"].default, 60)
+        self.assertEqual(inspect.signature(jumpos_agent.run_turn).parameters["timeout"].default, 60)
+
+    def test_slash_commands_hot_swap(self):
+        state = {"base_url": "https://openrouter.ai/api/v1", "model": "old-model", "api_key": "old-key"}
+        self.assertFalse(jumpos_agent.handle_slash_command("hello world", state))
+        self.assertTrue(jumpos_agent.handle_slash_command("/help", state))
+
+        self.assertTrue(jumpos_agent.handle_slash_command("/model new-model", state))
+        self.assertEqual(state["model"], "new-model")
+
+        self.assertTrue(
+            jumpos_agent.handle_slash_command("/key", state, getpass_fn=lambda _: "new-secret")
+        )
+        self.assertEqual(state["api_key"], "new-secret")
+
+        self.assertTrue(
+            jumpos_agent.handle_slash_command(
+                "/provider",
+                state,
+                setup_fn=lambda: ("https://api.deepseek.com/v1", "deepseek-chat", "ds-key"),
+            )
+        )
+        self.assertEqual(state["base_url"], "https://api.deepseek.com/v1")
+        self.assertEqual(state["model"], "deepseek-chat")
+        self.assertEqual(state["api_key"], "ds-key")
+
 
 if __name__ == "__main__":
     unittest.main()

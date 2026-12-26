@@ -120,13 +120,16 @@ Traditional OS installs need a spare USB drive, manual flashing tools, BIOS boot
 > - **BitLocker fully decrypted** on `C:` *(suspending Protection alone is not enough — Linux `ntfs3` cannot read an encrypted NTFS volume)*
 > - **Administrator** privileges, `≥ 50 MiB` free on the EFI System Partition, and `≥ 600 MiB` free on `C:`
 
-1. Download `JumpOS.exe` from your release server — or build it locally from source with `win-launcher/build-exe.ps1`.
+1. Download `JumpOS.exe` from [GitHub Releases](https://github.com/CodeToiLam/JumpOS/releases/latest) — or build it locally from source with `win-launcher/build-exe.ps1`.
 2. Open an **Administrator** terminal and run:
    ```powershell
    # Read-only pre-flight checks (UEFI, Secure Boot, BitLocker, disk space)
    .\JumpOS.exe --check-only
 
-   # Download release bundle from your server and schedule a ONE-TIME reboot
+   # Default: download from GitHub Releases (expects flat apks.tar.gz) & schedule ONE-TIME reboot
+   .\JumpOS.exe --install
+
+   # Or download from a self-hosted HTTP server (supports apks.tar.gz or apks/x86_64/ listing)
    .\JumpOS.exe --install --server http://<SERVER>:8000/releases/v0.1
 
    # Or stage from a local directory
@@ -167,11 +170,11 @@ Once booted, `jumpos-menu` presents three choices on `tty1`:
 | **`[3]`** | **`Drop to shell`** | Not required | None | Manual `root` shell | Manual control |
 
 - **Supported presets in `jumpos-agent`:** `[1]` OpenRouter *(supports free models)*, `[2]` DeepSeek API, `[3]` NVIDIA NIM API, `[4]` OpenAI API, `[5]` Custom / Local *(Ollama, vLLM, Google AI Studio OpenAI-compatible endpoint, etc.)*.
-- **If the API times out or runs out of quota mid-chat:** `jumpos-agent` catches HTTP/network/timeout errors (`120s` default via `--timeout`), prints the error, pops the failed message, and returns cleanly to `You>`. Press `Ctrl+C` or type `exit` to return to `jumpos-menu`.
+- **If the API times out or runs out of quota mid-chat:** `jumpos-agent` catches HTTP/network/timeout errors (`60s` default via `--timeout`), prints the error, rolls back the failed turn, and returns cleanly to `You>`. Use **`/key`**, **`/model`**, or **`/provider`** to hot-swap credentials/models without restarting, or press `Ctrl+C` / type `exit` to return to `jumpos-menu`.
 - **If the API drops during installation (`[1/7]–[7/7]`):** `jumpos-ctl apply` runs **100% locally** with zero LLM calls, so the OS install continues safely to completion.
 - **Pressed `[3]` by mistake?** Run `jumpos-menu` (or `jumpos-agent`) anytime to jump straight back in.
 
-> **Note on `[2] OpenCode Free`:** Because `jumpos-menu` currently invokes OpenCode via `exec`, exiting OpenCode drops to the shell rather than looping back to `jumpos-menu` automatically (run `jumpos-menu` to reopen). It also fetches OpenCode's native `musl` binary from `https://opencode.ai/install` on demand to keep the ISO compact.
+> **Note on `[2] OpenCode Free`:** Exiting OpenCode returns cleanly to `jumpos-menu` just like `[1]`. It fetches OpenCode's native `musl` binary from `https://opencode.ai/install` on demand to keep the ISO compact.
 
 ---
 
@@ -305,8 +308,7 @@ bash iso-build/build-nousb.sh
 - [x] **v0.1** — Windows No-USB launcher (`JumpOS.exe`) with UEFI/Secure Boot/BitLocker checks, one-time BCD boot, and `--uninstall`
 - [x] **v0.1** — Sandboxed `jumpos-agent.py` (4-tool allowlist, `[SAFETY GATE]`, `getpass` isolation) + optional OpenCode Free
 - [x] **v0.1** — Multi-distro installs: **Alpine Linux 3.25**, **Ubuntu 24.04 LTS (`noble`)**, **Arch Linux**
-- [ ] **v0.2** — Hot `/key`, `/model`, `/provider` commands & shorter default timeout (`60s`) in `jumpos-agent`
-- [ ] **v0.2** — Return to `jumpos-menu` cleanly after exiting `[2] OpenCode Free` (drop `exec`)
+- [x] **v0.1.1** — Hot `/key`, `/model`, `/provider` commands & `60s` default timeout in `jumpos-agent`; return cleanly to `jumpos-menu` after exiting `[2] OpenCode Free`; GitHub Releases default source + `apks.tar.gz` support in `JumpOS.exe`
 - [ ] **v0.2** — Keep-partition / dual-boot installer mode (preserve `D:` / shared-disk data partitions)
 - [ ] **v0.2** — `Linux → Windows` No-USB jump mode & Google AI Studio preset
 - [ ] **v0.2** — Publish signed binaries via GitHub Releases
