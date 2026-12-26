@@ -194,8 +194,23 @@ def stage_windows(
     if missing:
         raise RuntimeError(f"Missing required tools: {', '.join(missing)}")
 
-    size_out = run_cmd(["lsblk", "-b", "-n", "-o", "SIZE", part_path]).stdout.strip()
-    if not size_out.isdigit() or int(size_out) < MIN_STAGE_BYTES:
+    # Wait briefly for block node on mdev/udev systems before formatting
+    for _ in range(20):
+        if Path(part_path).exists():
+            break
+        if shutil.which("mdev"):
+            run_cmd(["mdev", "-s"], check=False)
+        import time as _time
+        _time.sleep(0.25)
+
+    # Read partition size via sysfs (reliable on mdev/udev) with lsblk fallback
+    sys_size = Path(f"/sys/class/block/{part_name}/size")
+    if sys_size.exists():
+        part_bytes = int(sys_size.read_text(encoding="utf-8").strip()) * 512
+    else:
+        size_out = run_cmd(["lsblk", "-b", "-n", "-o", "SIZE", part_path]).stdout.strip()
+        part_bytes = int(size_out) if size_out.isdigit() else 0
+    if part_bytes < MIN_STAGE_BYTES:
         raise RuntimeError(f"Target partition {part_path} must be at least 8 GiB.")
 
     print(f"[1/4] Formatting {part_path} as FAT32 (label=JUMPOSWIN)...")
@@ -203,12 +218,25 @@ def stage_windows(
 
     MOUNT_ISO.mkdir(parents=True, exist_ok=True)
     MOUNT_DST.mkdir(parents=True, exist_ok=True)
+    # Ensure UDF / loop modules are loaded for Windows 10/11 ISOs
+    for mod in ("loop", "udf"):
+        run_cmd(["modprobe", mod], check=False)
     run_cmd(["mount", "-o", "loop,ro", str(iso_path), str(MOUNT_ISO)])
     run_cmd(["mount", part_path, str(MOUNT_DST)])
     try:
         print("[2/4] Copying Windows installer files (splitting install.wim if > 4 GiB)...")
         wim_src = MOUNT_ISO / "sources" / "install.wim"
         split_needed = wim_src.exists() and needs_wim_split(wim_src.stat().st_size)
+
+        def _copy_dir_fat32(src_dir: Path, dst_dir: Path) -> None:
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            for child in src_dir.iterdir():
+                target = dst_dir / child.name
+                if child.is_dir():
+                    _copy_dir_fat32(child, target)
+                else:
+                    shutil.copyfile(child, target)
+
         for item in MOUNT_ISO.iterdir():
             dst = MOUNT_DST / item.name
             if item.name.lower() == "sources" and split_needed:
@@ -218,14 +246,14 @@ def stage_windows(
                         continue
                     target = dst / src_child.name
                     if src_child.is_dir():
-                        shutil.copytree(src_child, target)
+                        _copy_dir_fat32(src_child, target)
                     else:
-                        shutil.copy2(src_child, target)
+                        shutil.copyfile(src_child, target)
                 run_cmd(["wimlib-imagex", "split", str(wim_src), str(dst / "install.swm"), "3800"])
             elif item.is_dir():
-                shutil.copytree(item, dst)
+                _copy_dir_fat32(item, dst)
             else:
-                shutil.copy2(item, dst)
+                shutil.copyfile(item, dst)
 
         if not no_wifi_handoff:
             ssid, psk = detect_active_linux_wifi()
@@ -287,6 +315,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                 dry_run=args.dry_run,
                 no_wifi_handoff=args.no_wifi_handoff,
             )
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or exc.stdout or "").strip()[-1500:]
+        print(f"ERROR: Command failed ({exc.returncode}): {' '.join(exc.cmd)}", file=sys.stderr)
+        if detail:
+            print(detail, file=sys.stderr)
+        return 1
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1

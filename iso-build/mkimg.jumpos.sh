@@ -1,8 +1,8 @@
 profile_jumpos() {
 	profile_standard
 	title="JumpOS"
-	desc="JumpOS v0.1 - AI-Assisted Safe OS Installer.
-		Boots 100% into RAM with jumpos-ctl, jumpos-agent, Wi-Fi tools, and UEFI/BIOS support."
+	desc="JumpOS v0.2 - AI-Assisted Safe OS Installer.
+		Boots 100% into RAM with jumpos-ctl, jumpos-agent, jumpos-winjump, Wi-Fi tools, and UEFI/BIOS support."
 	profile_abbrev="jumpos"
 	arch="x86_64"
 	output_format="iso"
@@ -21,5 +21,6 @@ profile_jumpos() {
 		iw wpa_supplicant wireless-tools iproute2
 		openssh
 		debootstrap dpkg perl binutils gpgv zstd xz coreutils arch-install-scripts
+		ntfs-3g-progs wimlib
 		"
 }
