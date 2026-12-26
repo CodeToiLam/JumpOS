@@ -102,6 +102,38 @@ class JumpOSLauncherTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 jl.extract_apks_tar(bad_tar, out)
 
+    def test_wifi_handoff_parsing_and_pbkdf2_no_plaintext(self):
+        if_out = """
+Name                   : Wi-Fi
+State                  : connected
+SSID                   : MyHome"Net
+BSSID                  : aa:bb:cc:dd:ee:ff
+"""
+        self.assertEqual(jl.parse_connected_wifi_ssid(if_out), 'MyHome"Net')
+
+        wpa_prof = """
+    Authentication         : WPA2-Personal
+    Key Content            : SuperSecretWiFiPass!
+"""
+        psk, ok = jl.parse_wifi_profile_key(wpa_prof)
+        self.assertTrue(ok)
+        self.assertEqual(psk, "SuperSecretWiFiPass!")
+        conf = jl.build_wpa_supplicant_conf('MyHome"Net', psk)
+        self.assertIn('ssid="MyHome\\"Net"', conf)
+        self.assertNotIn("SuperSecretWiFiPass!", conf)
+        self.assertRegex(conf, r"psk=[0-9a-f]{64}")
+
+        open_prof = "    Authentication         : Open\n"
+        opsk, ook = jl.parse_wifi_profile_key(open_prof)
+        self.assertTrue(ook)
+        self.assertIsNone(opsk)
+        self.assertIn("key_mgmt=NONE", jl.build_wpa_supplicant_conf("Guest", None))
+
+        ent_prof = "    Authentication         : WPA2-Enterprise\n"
+        epsk, eok = jl.parse_wifi_profile_key(ent_prof)
+        self.assertFalse(eok)
+        self.assertIsNone(epsk)
+
 
 if __name__ == "__main__":
     unittest.main()

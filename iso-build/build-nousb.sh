@@ -116,6 +116,12 @@ if grep -qw "jumpos_nousb=1" "$ROOT"/proc/cmdline 2>/dev/null; then
 		if [ -f "$ROOT"/media/jumpos-win/JumpOS/jumpos.apkovl.tar.gz ] && [ -z "$KOPT_apkovl" ]; then
 			echo "$ROOT/media/jumpos-win/JumpOS/jumpos.apkovl.tar.gz" > "$ROOT"/tmp/apkovls
 		fi
+		# Zero-touch Wi-Fi Handoff: copy temporary PBKDF2-derived wpa_supplicant conf into RAM before C: is unmounted
+		if [ -f "$ROOT"/media/jumpos-win/JumpOS/wifi.conf ]; then
+			mkdir -p "$ROOT"/etc
+			cp "$ROOT"/media/jumpos-win/JumpOS/wifi.conf "$ROOT"/etc/jumpos-wifi.conf 2>/dev/null || true
+			chmod 600 "$ROOT"/etc/jumpos-wifi.conf 2>/dev/null || true
+		fi
 		eend 0
 	else
 		eend 1 "Could not find /JumpOS/modloop-lts on any NTFS partition"

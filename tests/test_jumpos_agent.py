@@ -167,6 +167,23 @@ class JumpOSAgentTests(unittest.TestCase):
         self.assertEqual(state["model"], "deepseek-chat")
         self.assertEqual(state["api_key"], "ds-key")
 
+    def test_gemini_preset_and_keep_partitions_args(self):
+        self.assertIn("gemini", jumpos_agent.PROVIDERS)
+        self.assertIn("generativelanguage.googleapis.com", jumpos_agent.PROVIDERS["gemini"]["base_url"])
+        argv, real = jumpos_agent.build_ctl_argv("/opt/jumpos/bin/jumpos-ctl", "jumpos_plan", {
+            "disk": "/dev/sda",
+            "mode": "keep-partitions",
+            "efi_part": "/dev/sda1",
+            "root_part": "/dev/sda5",
+        })
+        self.assertFalse(real)
+        self.assertIn("--mode", argv)
+        self.assertIn("keep-partitions", argv)
+        self.assertIn("--efi-part", argv)
+        self.assertIn("/dev/sda1", argv)
+        self.assertIn("--root-part", argv)
+        self.assertIn("/dev/sda5", argv)
+
 
 if __name__ == "__main__":
     unittest.main()

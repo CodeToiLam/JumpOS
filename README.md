@@ -7,7 +7,7 @@
 Boot straight from **Windows with no USB stick** (`JumpOS.exe`) or from a **hybrid BIOS/UEFI ISO** (`jumpos-v0.1.iso`), chat in plain English, and install **Alpine Linux**, **Ubuntu 24.04 LTS**, or **Arch Linux** — without ever giving an LLM raw destructive shell access.
 
 <p>
-  <img src="https://img.shields.io/badge/version-v0.1.0-2563eb?style=flat-square" alt="Version v0.1.0" />
+  <img src="https://img.shields.io/badge/version-v0.2.0--dev-2563eb?style=flat-square" alt="Version v0.2.0-dev" />
   <img src="https://img.shields.io/badge/base-Alpine%203.25%20x86__64-0d597f?style=flat-square" alt="Base Alpine 3.25" />
   <img src="https://img.shields.io/badge/distros-Alpine%20%7C%20Ubuntu%2024.04%20%7C%20Arch-16a34a?style=flat-square" alt="Supported Distros" />
   <img src="https://img.shields.io/badge/runtime-100%25%20RAM-059669?style=flat-square" alt="100% RAM Runtime" />
@@ -169,7 +169,7 @@ Once booted, `jumpos-menu` presents three choices on `tty1`:
 | **`[2]`** | **`OpenCode Free`** | Not required | ~260 MiB *(downloaded on demand)* | Full `bash` *(prompt-guided only)* | No out-of-band gate |
 | **`[3]`** | **`Drop to shell`** | Not required | None | Manual `root` shell | Manual control |
 
-- **Supported presets in `jumpos-agent`:** `[1]` OpenRouter *(supports free models)*, `[2]` DeepSeek API, `[3]` NVIDIA NIM API, `[4]` OpenAI API, `[5]` Custom / Local *(Ollama, vLLM, Google AI Studio OpenAI-compatible endpoint, etc.)*.
+- **Supported presets in `jumpos-agent`:** `[1]` OpenRouter *(supports free models)*, `[2]` DeepSeek API, `[3]` NVIDIA NIM API, `[4]` OpenAI API, `[5]` **Google AI Studio** *(Gemini OpenAI-compatible, free tier)*, `[6]` Custom / Local *(Ollama, vLLM, etc.)*.
 - **If the API times out or runs out of quota mid-chat:** `jumpos-agent` catches HTTP/network/timeout errors (`60s` default via `--timeout`), prints the error, rolls back the failed turn, and returns cleanly to `You>`. Use **`/key`**, **`/model`**, or **`/provider`** to hot-swap credentials/models without restarting, or press `Ctrl+C` / type `exit` to return to `jumpos-menu`.
 - **If the API drops during installation (`[1/7]–[7/7]`):** `jumpos-ctl apply` runs **100% locally** with zero LLM calls, so the OS install continues safely to completion.
 - **Pressed `[3]` by mistake?** Run `jumpos-menu` (or `jumpos-agent`) anytime to jump straight back in.
@@ -220,8 +220,8 @@ Per-partition resizing and dual-boot support are planned for <b>v0.2</b>.
 <br />
 Yes. You have three free options:
 <ul>
-  <li>Use a free API key from <b>OpenRouter</b> (preset <code>[1]</code>) or <b>NVIDIA NIM</b> (preset <code>[3]</code>).</li>
-  <li>Use <b>Google AI Studio</b> or a local model (<b>Ollama / vLLM</b>) via preset <code>[5] Custom / Local</code> with its OpenAI-compatible <code>/v1</code> endpoint.</li>
+  <li>Use a free API key from <b>OpenRouter</b> (preset <code>[1]</code>), <b>NVIDIA NIM</b> (preset <code>[3]</code>), or <b>Google AI Studio</b> (preset <code>[5]</code>).</li>
+  <li>Use a local model (<b>Ollama / vLLM</b>) via preset <code>[6] Custom / Local</code> with its OpenAI-compatible <code>/v1</code> endpoint.</li>
   <li>Select <b><code>[2] OpenCode Free</code></b> on the menu — no account or API key required (requires internet and ~260 MiB extra RAM).</li>
 </ul>
 </details>
@@ -253,8 +253,11 @@ JumpOS/
 ├── LICENSE                       # MIT License
 ├── bootstrap.sh                  # Alpine live bootstrapper (enables main+community repos, fetches tools)
 ├── bin/
-│   ├── jumpos-ctl                # Deterministic multi-distro installer CLI (sysinfo, list-disks, plan, apply)
-│   └── jumpos-agent.py           # Zero-dependency Python 3 stdlib AI CLI (4-tool allowlist + Safety Gate)
+│   ├── jumpos-ctl                # Deterministic multi-distro installer CLI (full-disk + keep-partitions)
+│   ├── jumpos-agent.py           # Zero-dependency Python 3 stdlib AI CLI (4-tool allowlist + Safety Gate)
+│   └── jumpos-winjump            # Linux → Windows No-USB staging CLI (FAT32 + WIM split + BootNext)
+├── .github/workflows/
+│   └── release.yml               # Automated test, build, optional Authenticode signing & Release upload
 ├── iso-build/
 │   ├── mkimg.jumpos.sh           # Alpine 3.25 mkimage hybrid BIOS+UEFI profile
 │   ├── genapkovl-jumpos.sh       # Generates apkovl (auto-login, dhcpcd, jumpos-ramcopy, payload)
@@ -309,9 +312,12 @@ bash iso-build/build-nousb.sh
 - [x] **v0.1** — Sandboxed `jumpos-agent.py` (4-tool allowlist, `[SAFETY GATE]`, `getpass` isolation) + optional OpenCode Free
 - [x] **v0.1** — Multi-distro installs: **Alpine Linux 3.25**, **Ubuntu 24.04 LTS (`noble`)**, **Arch Linux**
 - [x] **v0.1.1** — Hot `/key`, `/model`, `/provider` commands & `60s` default timeout in `jumpos-agent`; return cleanly to `jumpos-menu` after exiting `[2] OpenCode Free`; GitHub Releases default source + `apks.tar.gz` support in `JumpOS.exe`
-- [ ] **v0.2** — Keep-partition / dual-boot installer mode (preserve `D:` / shared-disk data partitions)
-- [ ] **v0.2** — `Linux → Windows` No-USB jump mode & Google AI Studio preset
-- [ ] **v0.2** — Publish signed binaries via GitHub Releases
+- [x] **v0.2 (source ready, `main`)** — **Zero-touch Wi-Fi Handoff (Windows → JumpOS & Linux → Windows)**: `JumpOS.exe` exports the active connected Wi-Fi profile (via `netsh wlan show profiles name="<SSID>" key=clear`) into temporary `C:\JumpOS\wifi.conf` as a **PBKDF2-derived hex PSK** (never plaintext; `--no-wifi-handoff` opts out), copies it into RAM on boot, connects automatically, and **immediately deletes/shreds the RAM copy** (`C:\JumpOS\wifi.conf` is cleaned up by `JumpOS.exe --uninstall` or full-disk wipe since `/init` mounts `C:` read-only). `jumpos-winjump` embeds an active `nmcli` Wi-Fi XML with a self-deleting `SetupComplete.cmd` (`del /f /q` after `netsh wlan add profile`).
+- [x] **v0.2 (source ready, `main`)** — **Keep-partition / dual-boot mode** (`jumpos-ctl plan --mode keep-partitions --efi-part ... --root-part ...`): preserves existing EFI + Windows/`D:` partitions, formats only the confirmed root partition (`CONFIRM <root_part>`), and adds a Windows Boot Manager GRUB chainloader when present *(automated NTFS shrinking is intentionally deferred until E2E VM verified)*.
+- [x] **v0.2 (source ready, `main`)** — **`Linux → Windows` No-USB CLI** (`bin/jumpos-winjump`): FAT32 staging (`>= 8 GiB`), automatic `wimlib-imagex split` when `install.wim > 4 GiB`, self-deleting Wi-Fi XML handoff, and one-time `efibootmgr --bootnext` *(unit/dry-run tested; pending live Windows Setup VM E2E)*.
+- [x] **v0.2 (source ready, `main`)** — **Google AI Studio (`gemini`) preset** in `jumpos-agent.py` (`GEMINI_API_KEY`, `gemini-2.5-flash` via OpenAI-compatible endpoint).
+- [x] **v0.2 (source ready, `main`)** — **GitHub Releases CI workflow** (`.github/workflows/release.yml`): automated unit tests, `JumpOS.exe` build, `SHA-256` checksum, and optional Authenticode signing when `WIN_CERT_PFX` / `WIN_CERT_PASS` secrets are configured.
+- [ ] **v0.2 E2E & Release** — Live hardware Wi-Fi test, `keep-partitions` & `jumpos-winjump` VM E2E verification, automated safe NTFS shrinking, and cutting the `v0.2.0` release tag (requires an Authenticode certificate for Windows SmartScreen signing).
 
 ---
 

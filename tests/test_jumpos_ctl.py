@@ -163,6 +163,62 @@ class JumpOSCtlTests(unittest.TestCase):
             rc_ok = jumpos_ctl.main(["apply", "--plan", str(plan_path), "--confirm", "vda", "--dry-run"])
             self.assertEqual(rc_ok, 0)
 
+    def test_keep_partitions_plan_and_chainload(self):
+        dual_lsblk = {
+            "blockdevices": [
+                {
+                    "name": "nvme0n1",
+                    "path": "/dev/nvme0n1",
+                    "size": 512 * 1024**3,
+                    "type": "disk",
+                    "tran": "nvme",
+                    "model": "NVMe SSD",
+                    "rm": False,
+                    "ro": False,
+                    "mountpoints": [None],
+                    "fstype": None,
+                    "children": [
+                        {"name": "nvme0n1p1", "path": "/dev/nvme0n1p1", "size": 100 * 1024**2, "fstype": "vfat", "mountpoints": []},
+                        {"name": "nvme0n1p2", "path": "/dev/nvme0n1p2", "size": 200 * 1024**3, "fstype": "ntfs", "mountpoints": []},
+                        {"name": "nvme0n1p3", "path": "/dev/nvme0n1p3", "size": 60 * 1024**3, "fstype": "ext4", "mountpoints": []},
+                    ],
+                }
+            ]
+        }
+        disks = {d["name"]: d for d in jumpos_ctl.classify_disks(dual_lsblk)}
+        plan = jumpos_ctl.build_plan(
+            disks["nvme0n1"], "dualbox", "tung", "UTC", 512, "UEFI",
+            jumpos_ctl.UBUNTU_DEFAULT_MIRROR, distro="ubuntu",
+            mode="keep-partitions", efi_part="/dev/nvme0n1p1", root_part="/dev/nvme0n1p3",
+        )
+        self.assertEqual(plan["mode"], "keep-partitions")
+        self.assertEqual(plan["confirm_token"], "nvme0n1p3")
+        self.assertTrue(plan["partitions"][0]["preserve"])
+        self.assertFalse(plan["partitions"][1]["preserve"])
+
+        # Same partition rejected
+        with self.assertRaises(ValueError):
+            jumpos_ctl.build_plan(
+                disks["nvme0n1"], "dualbox", "tung", "UTC", 512, "UEFI",
+                jumpos_ctl.UBUNTU_DEFAULT_MIRROR, distro="ubuntu",
+                mode="keep-partitions", efi_part="/dev/nvme0n1p1", root_part="/dev/nvme0n1p1",
+            )
+
+        # Dual-boot grub-install must NOT pass --removable (would overwrite Windows BOOTX64.EFI)
+        self.assertNotIn("--removable", jumpos_ctl.grub_install_args("JumpOS-Ubuntu", True))
+        self.assertIn("--removable", jumpos_ctl.grub_install_args("JumpOS-Ubuntu", False))
+
+        # Windows chainloader added only when bootmgfw.efi exists
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            win_efi = root / "boot" / "efi" / "EFI" / "Microsoft" / "Boot" / "bootmgfw.efi"
+            win_efi.parent.mkdir(parents=True, exist_ok=True)
+            win_efi.write_bytes(b"EFI")
+            jumpos_ctl.maybe_add_windows_chainload(root, "ABCD-1234")
+            custom = (root / "etc" / "grub.d" / "40_custom").read_text(encoding="utf-8")
+            self.assertIn("ABCD-1234", custom)
+            self.assertIn("/EFI/Microsoft/Boot/bootmgfw.efi", custom)
+
 
 if __name__ == "__main__":
     unittest.main()

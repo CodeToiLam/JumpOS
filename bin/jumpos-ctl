@@ -28,6 +28,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 VERSION = "0.2.0"
 SUPPORTED_DISTROS = ("alpine", "ubuntu", "arch")
+SUPPORTED_MODES = ("full-disk", "keep-partitions")
 MIN_DISK_BYTES = 4 * 1024 * 1024 * 1024      # 4 GiB minimum for Alpine
 MIN_DISK_BYTES_LARGE = 10 * 1024 * 1024 * 1024  # 10 GiB minimum for Ubuntu / Arch
 EFI_GPT_GUID = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
@@ -317,10 +318,16 @@ def build_plan(
     repo_url: str,
     distro: str = "alpine",
     release: str = "",
+    mode: str = "full-disk",
+    efi_part: str = "",
+    root_part: str = "",
 ) -> Dict[str, Any]:
     distro_norm = (distro or "alpine").strip().lower()
     if distro_norm not in SUPPORTED_DISTROS:
         raise ValueError(f"Unsupported distro {distro!r}. Choose one of: {', '.join(SUPPORTED_DISTROS)}")
+    mode_norm = (mode or "full-disk").strip().lower()
+    if mode_norm not in SUPPORTED_MODES:
+        raise ValueError(f"Unsupported mode {mode!r}. Choose one of: {', '.join(SUPPORTED_MODES)}")
     if disk_entry.get("protected"):
         reasons = ", ".join(disk_entry.get("protection_reasons") or ["protected"])
         raise ValueError(f"Refusing to plan protected disk {disk_entry['path']}: {reasons}")
@@ -332,7 +339,7 @@ def build_plan(
         raise ValueError(f"Invalid username: {username!r} (must not be 'root')")
     if not (256 <= efi_mb <= 2048):
         raise ValueError("EFI partition size must be between 256 and 2048 MiB.")
-    if distro_norm in ("ubuntu", "arch") and disk_entry["size_bytes"] < MIN_DISK_BYTES_LARGE:
+    if mode_norm == "full-disk" and distro_norm in ("ubuntu", "arch") and disk_entry["size_bytes"] < MIN_DISK_BYTES_LARGE:
         raise ValueError(
             f"Disk {disk_entry['path']} ({disk_entry['size_human']}) is too small for {distro_norm}; "
             f"minimum is {human_bytes(MIN_DISK_BYTES_LARGE)}."
@@ -355,11 +362,69 @@ def build_plan(
         pkgs = list(ARCH_PACKAGES)
 
     disk_path = disk_entry["path"]
-    p1, p2 = partition_paths(disk_path)
-    root_bytes = disk_entry["size_bytes"] - (efi_mb + 4) * 1024 * 1024
+    if mode_norm == "keep-partitions":
+        if not efi_part or not root_part:
+            raise ValueError("keep-partitions mode requires both --efi-part and --root-part.")
+        if efi_part == root_part:
+            raise ValueError("--efi-part and --root-part must be different partitions.")
+        part_map = {p["path"]: p for p in disk_entry.get("partitions") or []}
+        if efi_part not in part_map:
+            raise ValueError(f"EFI partition {efi_part!r} not found on disk {disk_path}.")
+        if root_part not in part_map:
+            raise ValueError(f"Root partition {root_part!r} not found on disk {disk_path}.")
+        if part_map[efi_part].get("mountpoints") or part_map[root_part].get("mountpoints"):
+            raise ValueError("Target EFI/root partitions must be unmounted before planning keep-partitions.")
+        p1, p2 = efi_part, root_part
+        root_size_human = part_map[root_part].get("size_human") or "existing"
+        confirm_token = Path(root_part).name
+        efi_entry = {
+            "index": 1,
+            "path": p1,
+            "label": "EFI (REUSED - NOT FORMATTED)",
+            "size_mb": efi_mb,
+            "fstype": part_map[efi_part].get("fstype") or "vfat",
+            "mount": "/boot/efi",
+            "gpt_type": EFI_GPT_GUID,
+            "preserve": True,
+        }
+        root_entry = {
+            "index": 2,
+            "path": p2,
+            "label": "ROOT (FORMAT ONLY THIS PARTITION)",
+            "size_human": root_size_human,
+            "fstype": "ext4",
+            "mount": "/",
+            "gpt_type": LINUX_ROOT_GPT_GUID,
+            "preserve": False,
+        }
+    else:
+        p1, p2 = partition_paths(disk_path)
+        root_bytes = disk_entry["size_bytes"] - (efi_mb + 4) * 1024 * 1024
+        confirm_token = disk_entry["name"]
+        efi_entry = {
+            "index": 1,
+            "path": p1,
+            "label": "EFI",
+            "size_mb": efi_mb,
+            "fstype": "vfat",
+            "mount": "/boot/efi",
+            "gpt_type": EFI_GPT_GUID,
+            "preserve": False,
+        }
+        root_entry = {
+            "index": 2,
+            "path": p2,
+            "label": "ROOT",
+            "size_human": human_bytes(max(root_bytes, 0)),
+            "fstype": "ext4",
+            "mount": "/",
+            "gpt_type": LINUX_ROOT_GPT_GUID,
+            "preserve": False,
+        }
 
     return {
-        "schema": "jumpos-plan/v1",
+        "schema": "jumpos-plan/v2",
+        "mode": mode_norm,
         "plan_id": str(uuid.uuid4()),
         "distro": distro_norm,
         "os": os_name,
@@ -372,30 +437,11 @@ def build_plan(
         "target_disk_size_bytes": disk_entry["size_bytes"],
         "target_disk_size_human": disk_entry["size_human"],
         "target_disk_model": disk_entry["model"],
-        "confirm_token": disk_entry["name"],
+        "confirm_token": confirm_token,
         "hostname": hostname,
         "username": username,
         "timezone": timezone,
-        "partitions": [
-            {
-                "index": 1,
-                "path": p1,
-                "label": "EFI",
-                "size_mb": efi_mb,
-                "fstype": "vfat",
-                "mount": "/boot/efi",
-                "gpt_type": EFI_GPT_GUID,
-            },
-            {
-                "index": 2,
-                "path": p2,
-                "label": "ROOT",
-                "size_human": human_bytes(max(root_bytes, 0)),
-                "fstype": "ext4",
-                "mount": "/",
-                "gpt_type": LINUX_ROOT_GPT_GUID,
-            },
-        ],
+        "partitions": [efi_entry, root_entry],
         "packages": pkgs,
     }
 
@@ -408,8 +454,45 @@ def validate_confirm(plan: Dict[str, Any], confirm: str) -> None:
         )
 
 
-def check_required_tools(distro: str) -> List[str]:
-    needed = ["sfdisk", "wipefs", "mkfs.vfat", "mkfs.ext4", "blkid", "mount", "umount", "chroot"]
+def maybe_add_windows_chainload(root: Path, efi_uuid: str) -> None:
+    """Add a GRUB chainloader menuentry if Windows Boot Manager exists on /boot/efi."""
+    win_efi = root / "boot" / "efi" / "EFI" / "Microsoft" / "Boot" / "bootmgfw.efi"
+    if not win_efi.exists():
+        return
+    custom = root / "etc" / "grub.d" / "40_custom"
+    custom.parent.mkdir(parents=True, exist_ok=True)
+    entry = (
+        "\nmenuentry \"Windows Boot Manager (JumpOS Dual-Boot)\" {\n"
+        "    insmod part_gpt\n"
+        "    insmod fat\n"
+        "    insmod chain\n"
+        f"    search --no-floppy --fs-uuid --set=root {efi_uuid}\n"
+        "    chainloader /EFI/Microsoft/Boot/bootmgfw.efi\n"
+        "}\n"
+    )
+    existing = custom.read_text(encoding="utf-8", errors="ignore") if custom.exists() else "#!/bin/sh\nexec tail -n +3 $0\n"
+    if "JumpOS Dual-Boot" not in existing:
+        custom.write_text(existing.rstrip() + "\n" + entry, encoding="utf-8")
+        os.chmod(custom, 0o755)
+
+
+def grub_install_args(bootloader_id: str, keep_partitions: bool) -> List[str]:
+    args = [
+        "grub-install",
+        "--target=x86_64-efi",
+        "--efi-directory=/boot/efi",
+        f"--bootloader-id={bootloader_id}",
+    ]
+    if not keep_partitions:
+        args.append("--removable")
+    args.append("--recheck")
+    return args
+
+
+def check_required_tools(distro: str, keep_partitions: bool = False) -> List[str]:
+    needed = ["mkfs.ext4", "blkid", "mount", "umount", "chroot"]
+    if not keep_partitions:
+        needed = ["sfdisk", "wipefs", "mkfs.vfat"] + needed
     if distro == "alpine":
         needed += ["apk"]
     elif distro == "ubuntu":
@@ -542,18 +625,10 @@ def install_alpine(
         for kv in kvers:
             run_cmd(["chroot", str(MOUNT_ROOT), "mkinitfs", kv])
 
-        run_cmd(
-            [
-                "chroot",
-                str(MOUNT_ROOT),
-                "grub-install",
-                "--target=x86_64-efi",
-                "--efi-directory=/boot/efi",
-                "--bootloader-id=JumpOS-Alpine",
-                "--removable",
-                "--recheck",
-            ]
-        )
+        keep_parts = (plan.get("mode") or "full-disk") == "keep-partitions"
+        if keep_parts:
+            maybe_add_windows_chainload(MOUNT_ROOT, efi_uuid)
+        run_cmd(["chroot", str(MOUNT_ROOT), *grub_install_args("JumpOS-Alpine", keep_parts)])
         run_cmd(["chroot", str(MOUNT_ROOT), "grub-mkconfig", "-o", "/boot/grub/grub.cfg"])
     finally:
         unmount_chroot_vfs(MOUNT_ROOT, efivars_dst)
@@ -642,19 +717,10 @@ def install_ubuntu(
 
         run_cmd(["chroot", str(MOUNT_ROOT), "systemctl", "enable", "systemd-networkd", "systemd-resolved", "ssh"], env=chroot_env, check=False)
 
-        run_cmd(
-            [
-                "chroot",
-                str(MOUNT_ROOT),
-                "grub-install",
-                "--target=x86_64-efi",
-                "--efi-directory=/boot/efi",
-                "--bootloader-id=JumpOS-Ubuntu",
-                "--removable",
-                "--recheck",
-            ],
-            env=chroot_env,
-        )
+        keep_parts = (plan.get("mode") or "full-disk") == "keep-partitions"
+        if keep_parts:
+            maybe_add_windows_chainload(MOUNT_ROOT, efi_uuid)
+        run_cmd(["chroot", str(MOUNT_ROOT), *grub_install_args("JumpOS-Ubuntu", keep_parts)], env=chroot_env)
         run_cmd(["chroot", str(MOUNT_ROOT), "update-grub"], env=chroot_env)
 
         # Configure systemd-resolved stub resolver after apt finishes
@@ -772,19 +838,10 @@ def install_arch(
         os.chmod(wheel_file, 0o440)
 
         run_cmd(["chroot", str(MOUNT_ROOT), "systemctl", "enable", "NetworkManager", "sshd"], env=chroot_env, check=False)
-        run_cmd(
-            [
-                "chroot",
-                str(MOUNT_ROOT),
-                "grub-install",
-                "--target=x86_64-efi",
-                "--efi-directory=/boot/efi",
-                "--bootloader-id=JumpOS-Arch",
-                "--removable",
-                "--recheck",
-            ],
-            env=chroot_env,
-        )
+        keep_parts = (plan.get("mode") or "full-disk") == "keep-partitions"
+        if keep_parts:
+            maybe_add_windows_chainload(MOUNT_ROOT, efi_uuid)
+        run_cmd(["chroot", str(MOUNT_ROOT), *grub_install_args("JumpOS-Arch", keep_parts)], env=chroot_env)
         run_cmd(["chroot", str(MOUNT_ROOT), "grub-mkconfig", "-o", "/boot/grub/grub.cfg"], env=chroot_env)
     finally:
         unmount_chroot_vfs(MOUNT_ROOT, efivars_dst)
@@ -805,12 +862,17 @@ def apply_plan(plan: Dict[str, Any], confirm: str, dry_run: bool = False) -> Non
     if dry_run:
         print("=== DRY RUN (NO DISK WRITES) ===")
         print(f"Distro      : {distro} ({plan.get('release', 'default')})")
+        print(f"Mode        : {plan.get('mode', 'full-disk')}")
         print(f"Target disk : {disk_path} ({plan['target_disk_size_human']}, {plan['target_disk_model']})")
         print(f"Confirm OK  : {confirm}")
-        print(f"Partitions  : p1={p1} ({plan['partitions'][0]['size_mb']}MiB vfat), p2={p2} (ext4)")
+        if plan.get("mode") == "keep-partitions":
+            print(f"Partitions  : REUSE EFI={p1} (NOT formatted), FORMAT ROOT={p2} (ext4)")
+        else:
+            print(f"Partitions  : p1={p1} ({plan['partitions'][0]['size_mb']}MiB vfat), p2={p2} (ext4)")
         print(f"Hostname    : {plan['hostname']} | User: {plan['username']} | TZ: {plan['timezone']}")
-        print("--- sfdisk script ---")
-        print(sfdisk_script, end="")
+        if plan.get("mode") != "keep-partitions":
+            print("--- sfdisk script ---")
+            print(sfdisk_script, end="")
         print("--- packages ---")
         print(" ".join(plan["packages"]))
         return
@@ -831,7 +893,8 @@ def apply_plan(plan: Dict[str, Any], confirm: str, dry_run: bool = False) -> Non
     if live["mounts"]:
         raise RuntimeError(f"Target disk {disk_path} has mounted partitions: {', '.join(live['mounts'])}")
 
-    missing = check_required_tools(distro)
+    keep_parts_plan = (plan.get("mode") or "full-disk") == "keep-partitions"
+    missing = check_required_tools(distro, keep_partitions=keep_parts_plan)
     if missing:
         raise RuntimeError(f"Missing required tools for {distro}: {', '.join(missing)}")
 
@@ -855,26 +918,31 @@ def apply_plan(plan: Dict[str, Any], confirm: str, dry_run: bool = False) -> Non
     except OSError:
         pass
 
-    log_status(f"[1/7] Wiping signatures & writing GPT table on {disk_path}...")
-    run_cmd(["wipefs", "-a", disk_path])
-    run_cmd(["sfdisk", disk_path], input_text=sfdisk_script)
-    if shutil.which("udevadm"):
-        run_cmd(["udevadm", "settle"], check=False)
-    if shutil.which("partx"):
-        run_cmd(["partx", "-u", disk_path], check=False)
-    if shutil.which("mdev"):
-        run_cmd(["mdev", "-s"], check=False)
-    for _ in range(20):
-        if Path(p1).exists() and Path(p2).exists():
-            break
-        time.sleep(0.25)
+    keep_partitions = (plan.get("mode") or "full-disk") == "keep-partitions"
+    log_status(f"[1/7] {'Keeping partition table (skipping wipefs/sfdisk)' if keep_partitions else f'Wiping signatures & writing GPT table on {disk_path}'}...")
+    if not keep_partitions:
+        run_cmd(["wipefs", "-a", disk_path])
+        run_cmd(["sfdisk", disk_path], input_text=sfdisk_script)
+        if shutil.which("udevadm"):
+            run_cmd(["udevadm", "settle"], check=False)
+        if shutil.which("partx"):
+            run_cmd(["partx", "-u", disk_path], check=False)
         if shutil.which("mdev"):
             run_cmd(["mdev", "-s"], check=False)
+        for _ in range(20):
+            if Path(p1).exists() and Path(p2).exists():
+                break
+            time.sleep(0.25)
+            if shutil.which("mdev"):
+                run_cmd(["mdev", "-s"], check=False)
     if not (Path(p1).exists() and Path(p2).exists()):
-        raise RuntimeError(f"Partition nodes did not appear after sfdisk: {p1}, {p2}")
+        raise RuntimeError(f"Partition nodes did not appear: {p1}, {p2}")
 
-    log_status(f"[2/7] Formatting {p1} (FAT32 EFI) and {p2} (ext4 ROOT)...")
-    run_cmd(["mkfs.vfat", "-F32", "-n", "EFI", p1])
+    if keep_partitions:
+        log_status(f"[2/7] Reusing EFI {p1} (NOT formatted) and formatting {p2} (ext4 ROOT)...")
+    else:
+        log_status(f"[2/7] Formatting {p1} (FAT32 EFI) and {p2} (ext4 ROOT)...")
+        run_cmd(["mkfs.vfat", "-F32", "-n", "EFI", p1])
     run_cmd(["mkfs.ext4", "-F", "-L", "ROOT", p2])
     efi_uuid = get_part_uuid(p1)
     root_uuid = get_part_uuid(p2)
@@ -921,6 +989,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_plan.add_argument("--username", default="user")
     p_plan.add_argument("--timezone", default="UTC")
     p_plan.add_argument("--efi-mb", type=int, default=512)
+    p_plan.add_argument("--mode", choices=list(SUPPORTED_MODES), default="full-disk", help="full-disk (default) or keep-partitions (dual-boot)")
+    p_plan.add_argument("--efi-part", default="", help="Existing FAT32 EFI partition (required for keep-partitions)")
+    p_plan.add_argument("--root-part", default="", help="Existing root partition to format (required for keep-partitions)")
     p_plan.add_argument("--repo-url", default="")
     p_plan.add_argument("--out", default="/tmp/jumpos-plan.json")
     p_plan.add_argument("--mock-lsblk", help="Internal/testing: path to mock lsblk JSON")
@@ -968,6 +1039,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 repo_url=repo,
                 distro=args.distro,
                 release=args.release,
+                mode=args.mode,
+                efi_part=args.efi_part,
+                root_part=args.root_part,
             )
             out_path = Path(args.out)
             out_path.parent.mkdir(parents=True, exist_ok=True)

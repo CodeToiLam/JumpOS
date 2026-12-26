@@ -1,0 +1,65 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run core & agent unit tests
+        run: python -m unittest discover -s tests -v
+
+  build-windows-launcher:
+    needs: test-linux
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install PyInstaller
+        run: python -m pip install --upgrade pip pyinstaller
+      - name: Test & build JumpOS.exe
+        shell: pwsh
+        run: ./win-launcher/build-exe.ps1
+      - name: Optional Authenticode signing (when WIN_CERT_PFX secret is set)
+        shell: pwsh
+        env:
+          WIN_CERT_PFX: ${{ secrets.WIN_CERT_PFX }}
+          WIN_CERT_PASS: ${{ secrets.WIN_CERT_PASS }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WIN_CERT_PFX)) {
+            Write-Host "WIN_CERT_PFX not configured; publishing unsigned binary with SHA-256 checksum."
+            exit 0
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP "codesign.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WIN_CERT_PFX))
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter signtool.exe |
+            Where-Object { $_.FullName -match '\\x64\\' } | Select-Object -Last 1 -ExpandProperty FullName
+          & $signtool sign /f $pfx /p $env:WIN_CERT_PASS /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 "win-launcher/dist/JumpOS.exe"
+          Remove-Item $pfx -Force
+      - name: Compute SHA-256 checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash "win-launcher/dist/JumpOS.exe" -Algorithm SHA256).Hash.ToLower()
+          "$hash  JumpOS.exe" | Set-Content -Path "win-launcher/dist/JumpOS.exe.sha256" -NoNewline
+          Get-Content "win-launcher/dist/JumpOS.exe.sha256"
+      - name: Upload assets to GitHub Release (tag pushes only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            win-launcher/dist/JumpOS.exe
+            win-launcher/dist/JumpOS.exe.sha256
+          generate_release_notes: true

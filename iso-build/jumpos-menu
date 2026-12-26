@@ -99,12 +99,80 @@ print_banner() {
     echo "========================================================="
 }
 
+cleanup_wifi_handoff() {
+    for _wf in /etc/jumpos-wifi.conf /run/jumpos-wifi.conf; do
+        if [ -f "$_wf" ]; then
+            if command -v shred >/dev/null 2>&1; then
+                shred -u "$_wf" 2>/dev/null || rm -f "$_wf"
+            else
+                rm -f "$_wf"
+            fi
+        fi
+    done
+}
+
+auto_connect_wifi_handoff() {
+    HANDOFF=""
+    for _wf in /etc/jumpos-wifi.conf /run/jumpos-wifi.conf; do
+        if [ -f "$_wf" ]; then
+            HANDOFF="$_wf"
+            break
+        fi
+    done
+    [ -n "$HANDOFF" ] || return 1
+    if ! has_wifi; then
+        cleanup_wifi_handoff
+        return 1
+    fi
+    WIFI_IFACE=""
+    for d in /sys/class/net/*; do
+        if [ -d "$d/wireless" ] || [ -d "$d/phy80211" ]; then
+            WIFI_IFACE="$(basename "$d")"
+            break
+        fi
+    done
+    [ -n "$WIFI_IFACE" ] || { cleanup_wifi_handoff; return 1; }
+    echo "Connecting automatically via Zero-touch Wi-Fi Handoff (${WIFI_IFACE})..."
+    ip link set "$WIFI_IFACE" up 2>/dev/null || true
+    pkill -f "wpa_supplicant.*-i ${WIFI_IFACE}" 2>/dev/null || true
+    rm -f "/run/wpa_supplicant/${WIFI_IFACE}" 2>/dev/null || true
+    chmod 600 "$HANDOFF" 2>/dev/null || true
+    wpa_supplicant -B -i "$WIFI_IFACE" -c "$HANDOFF" >/dev/null 2>&1 || {
+        cleanup_wifi_handoff
+        return 1
+    }
+    # Immediately remove the temporary handoff file from RAM once wpa_supplicant loaded it
+    cleanup_wifi_handoff
+    if command -v dhcpcd >/dev/null 2>&1; then
+        dhcpcd -n "$WIFI_IFACE" >/dev/null 2>&1 || dhcpcd -b "$WIFI_IFACE" >/dev/null 2>&1 || true
+    else
+        udhcpc -i "$WIFI_IFACE" -n -q >/dev/null 2>&1 || true
+    fi
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        sleep 1
+        if check_online; then
+            echo "Zero-touch Wi-Fi connected! Temporary handoff file deleted from RAM."
+            return 0
+        fi
+    done
+    echo "Zero-touch Wi-Fi handoff timed out; falling back to manual setup."
+    return 1
+}
+
 if [ "$AUTO_MODE" = "1" ]; then
-    echo "Starting JumpOS v0.1..."
-    if ! wait_for_lan; then
-        echo "No internet connection detected over Ethernet."
-        if has_wifi; then
-            /usr/local/bin/jumpos-wifi-setup || true
+    echo "Starting JumpOS v0.2..."
+    if wait_for_lan; then
+        # Ethernet already online — wipe any unused Wi-Fi handoff file immediately
+        cleanup_wifi_handoff
+    else
+        if auto_connect_wifi_handoff; then
+            :
+        else
+            cleanup_wifi_handoff
+            echo "No internet connection detected over Ethernet."
+            if has_wifi; then
+                /usr/local/bin/jumpos-wifi-setup || true
+            fi
         fi
     fi
 fi

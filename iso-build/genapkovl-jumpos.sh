@@ -199,13 +199,15 @@ EOF
 mkdir -p "$tmp/opt/jumpos/bin" "$tmp/usr/local/bin" "$tmp/root"
 cp "$JUMPOS_SRC/bin/jumpos-ctl" "$tmp/opt/jumpos/bin/jumpos-ctl"
 cp "$JUMPOS_SRC/bin/jumpos-agent.py" "$tmp/opt/jumpos/bin/jumpos-agent.py"
+cp "$JUMPOS_SRC/bin/jumpos-winjump" "$tmp/opt/jumpos/bin/jumpos-winjump"
 cp "$JUMPOS_SRC/PROMPT.md" "$tmp/opt/jumpos/PROMPT.md"
-chown root:root "$tmp/opt/jumpos/bin/jumpos-ctl" "$tmp/opt/jumpos/bin/jumpos-agent.py" "$tmp/opt/jumpos/PROMPT.md"
-chmod 0755 "$tmp/opt/jumpos/bin/jumpos-ctl" "$tmp/opt/jumpos/bin/jumpos-agent.py"
+chown root:root "$tmp/opt/jumpos/bin/jumpos-ctl" "$tmp/opt/jumpos/bin/jumpos-agent.py" "$tmp/opt/jumpos/bin/jumpos-winjump" "$tmp/opt/jumpos/PROMPT.md"
+chmod 0755 "$tmp/opt/jumpos/bin/jumpos-ctl" "$tmp/opt/jumpos/bin/jumpos-agent.py" "$tmp/opt/jumpos/bin/jumpos-winjump"
 chmod 0644 "$tmp/opt/jumpos/PROMPT.md"
 
 ln -sf /opt/jumpos/bin/jumpos-ctl "$tmp/usr/local/bin/jumpos-ctl"
 ln -sf /opt/jumpos/bin/jumpos-agent.py "$tmp/usr/local/bin/jumpos-agent"
+ln -sf /opt/jumpos/bin/jumpos-winjump "$tmp/usr/local/bin/jumpos-winjump"
 
 cp "$SCRIPTDIR/jumpos-wifi-setup" "$tmp/usr/local/bin/jumpos-wifi-setup"
 cp "$SCRIPTDIR/jumpos-menu" "$tmp/usr/local/bin/jumpos-menu"

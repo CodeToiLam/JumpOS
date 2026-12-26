@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""
+jumpos-winjump: Linux -> Windows No-USB UEFI Installer Staging CLI (JumpOS v0.2).
+
+Prepares a dedicated FAT32 partition (>= 8 GiB) from a local Windows 10/11 ISO,
+splits sources/install.wim via `wimlib-imagex split` when > 4 GiB so UEFI FAT32
+boots cleanly without extra NTFS drivers, optionally exports the active Linux
+Wi-Fi profile (NetworkManager) into a self-deleting SetupComplete.cmd XML import,
+and schedules a ONE-TIME UEFI boot via `efibootmgr --bootnext`.
+
+NOTE: Dry-run and unit-tested; not yet E2E tested on bare-metal Windows Setup.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import xml.sax.saxutils as saxutils
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+VERSION = "0.2.0"
+MIN_STAGE_BYTES = 8 * 1024 * 1024 * 1024  # 8 GiB FAT32 staging partition
+FAT32_MAX_FILE = 4 * 1024 * 1024 * 1024 - 1
+BOOT_LABEL = "JumpOS Windows Setup"
+MOUNT_ISO = Path("/mnt/jumpos-win-iso")
+MOUNT_DST = Path("/mnt/jumpos-win-stage")
+
+
+def run_cmd(cmd: List[str], check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, capture_output=True, text=True, check=check)
+
+
+def needs_wim_split(wim_size_bytes: int) -> bool:
+    return wim_size_bytes > FAT32_MAX_FILE
+
+
+def parse_disk_and_part(part_path: str) -> Tuple[str, int]:
+    """Split /dev/sda3 -> (/dev/sda, 3) or /dev/nvme0n1p4 -> (/dev/nvme0n1, 4)."""
+    m = re.match(r"^(/dev/(?:nvme\d+n\d+|mmcblk\d+))p(\d+)$", part_path)
+    if m:
+        return m.group(1), int(m.group(2))
+    m2 = re.match(r"^(/dev/[a-zA-Z]+)(\d+)$", part_path)
+    if m2:
+        return m2.group(1), int(m2.group(2))
+    raise ValueError(f"Cannot parse disk and partition number from {part_path!r}")
+
+
+def parse_efibootmgr_created_num(output: str, label: str = BOOT_LABEL) -> Optional[str]:
+    for line in output.splitlines():
+        if label.lower() in line.lower():
+            m = re.match(r"^Boot([0-9A-Fa-f]{4})\*?\s+", line.strip())
+            if m:
+                return m.group(1).upper()
+    return None
+
+
+def build_windows_wlan_xml(ssid: str, psk: Optional[str]) -> str:
+    """Build a valid Windows WLANProfile XML document (XML-escaped)."""
+    if not ssid or any(ch in ssid for ch in ("\r", "\n", "\x00")):
+        raise ValueError("Invalid Wi-Fi SSID.")
+    ssid_xml = saxutils.escape(ssid)
+    ssid_hex = ssid.encode("utf-8").hex().upper()
+    if psk is None:
+        security = (
+            "      <authEncryption>\n"
+            "        <authentication>open</authentication>\n"
+            "        <encryption>none</encryption>\n"
+            "        <useOneX>false</useOneX>\n"
+            "      </authEncryption>\n"
+        )
+    else:
+        if any(ch in psk for ch in ("\r", "\n", "\x00")) or not (8 <= len(psk) <= 63):
+            raise ValueError("WPA2-PSK passphrase must be 8-63 characters.")
+        psk_xml = saxutils.escape(psk)
+        security = (
+            "      <authEncryption>\n"
+            "        <authentication>WPA2PSK</authentication>\n"
+            "        <encryption>AES</encryption>\n"
+            "        <useOneX>false</useOneX>\n"
+            "      </authEncryption>\n"
+            "      <sharedKey>\n"
+            "        <keyType>passPhrase</keyType>\n"
+            "        <protected>false</protected>\n"
+            f"        <keyMaterial>{psk_xml}</keyMaterial>\n"
+            "      </sharedKey>\n"
+        )
+    return (
+        '<?xml version="1.0"?>\n'
+        '<WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">\n'
+        f"  <name>{ssid_xml}</name>\n"
+        "  <SSIDConfig>\n"
+        "    <SSID>\n"
+        f"      <hex>{ssid_hex}</hex>\n"
+        f"      <name>{ssid_xml}</name>\n"
+        "    </SSID>\n"
+        "  </SSIDConfig>\n"
+        "  <connectionType>ESS</connectionType>\n"
+        "  <connectionMode>auto</connectionMode>\n"
+        "  <MSM>\n"
+        "    <security>\n"
+        f"{security}"
+        "    </security>\n"
+        "  </MSM>\n"
+        "</WLANProfile>\n"
+    )
+
+
+def build_setup_complete_cmd() -> str:
+    """Import temporary Wi-Fi XML during Windows Setup and delete it immediately."""
+    return (
+        "@echo off\r\n"
+        'set "WXML=%WINDIR%\\Setup\\Scripts\\jumpos-wifi.xml"\r\n'
+        'if exist "%WXML%" (\r\n'
+        '    netsh wlan add profile filename="%WXML%" user=all >nul 2>&1\r\n'
+        '    del /f /q "%WXML%" >nul 2>&1\r\n'
+        ")\r\n"
+    )
+
+
+def detect_active_linux_wifi() -> Tuple[Optional[str], Optional[str]]:
+    """Read active Wi-Fi SSID & PSK via NetworkManager `nmcli` (returns (None, None) if unavailable)."""
+    if not shutil.which("nmcli"):
+        return None, None
+    r = run_cmd(["nmcli", "-t", "-f", "TYPE,STATE,CONNECTION", "dev"], check=False)
+    conn = ""
+    for line in (r.stdout or "").splitlines():
+        parts = line.split(":", 2)
+        if len(parts) == 3 and parts[0] == "wifi" and parts[1] == "connected":
+            conn = parts[2].strip()
+            break
+    if not conn:
+        return None, None
+    r_ssid = run_cmd(["nmcli", "-g", "802-11-wireless.ssid", "connection", "show", conn], check=False)
+    ssid = (r_ssid.stdout or "").strip()
+    if not ssid:
+        return None, None
+    r_psk = run_cmd(["nmcli", "-s", "-g", "802-11-wireless-security.psk", "connection", "show", conn], check=False)
+    psk = (r_psk.stdout or "").strip() or None
+    return ssid, psk
+
+
+def check_prereqs() -> Dict[str, object]:
+    tools = {t: bool(shutil.which(t)) for t in ("efibootmgr", "mkfs.vfat", "mount", "umount", "wimlib-imagex", "lsblk")}
+    return {
+        "version": VERSION,
+        "uefi": Path("/sys/firmware/efi").exists(),
+        "is_root": (os.geteuid() == 0) if hasattr(os, "geteuid") else False,
+        "tools": tools,
+        "nmcli": bool(shutil.which("nmcli")),
+    }
+
+
+def stage_windows(
+    iso_path: Path,
+    part_path: str,
+    confirm: str,
+    dry_run: bool,
+    no_wifi_handoff: bool,
+) -> int:
+    if not iso_path.exists():
+        raise FileNotFoundError(f"Windows ISO not found: {iso_path}")
+    disk, part_num = parse_disk_and_part(part_path)
+    part_name = Path(part_path).name
+    if confirm != part_name:
+        raise ValueError(f"Confirmation mismatch: got {confirm!r}, expected exact partition name {part_name!r}.")
+
+    print(f"=== JumpOS Windows Jump Staging ({'DRY-RUN' if dry_run else 'LIVE'}) ===")
+    print(f"  Windows ISO : {iso_path} ({iso_path.stat().st_size / (1024**3):.2f} GiB)")
+    print(f"  Target part : {part_path} (disk={disk}, part={part_num}, formatted FAT32)")
+    print(f"  Boot entry  : {BOOT_LABEL} (one-time via efibootmgr --bootnext)")
+
+    if dry_run:
+        ssid, psk = (None, None) if no_wifi_handoff else detect_active_linux_wifi()
+        if ssid:
+            _ = build_windows_wlan_xml(ssid, psk)
+            print(f"  Wi-Fi XML   : Would embed self-deleting SetupComplete.cmd for '{ssid}'")
+        else:
+            print("  Wi-Fi XML   : Skipped (no active nmcli Wi-Fi or --no-wifi-handoff)")
+        print("[DRY-RUN] Verified arguments. No disk or UEFI NVRAM changes made.")
+        return 0
+
+    prereqs = check_prereqs()
+    if not prereqs["is_root"]:
+        raise RuntimeError("Run as root to mount ISO, format staging partition, and update UEFI BootNext.")
+    if not prereqs["uefi"]:
+        raise RuntimeError("UEFI boot mode is required for Linux -> Windows No-USB jump.")
+    missing = [k for k, v in prereqs["tools"].items() if not v]  # type: ignore[union-attr]
+    if missing:
+        raise RuntimeError(f"Missing required tools: {', '.join(missing)}")
+
+    size_out = run_cmd(["lsblk", "-b", "-n", "-o", "SIZE", part_path]).stdout.strip()
+    if not size_out.isdigit() or int(size_out) < MIN_STAGE_BYTES:
+        raise RuntimeError(f"Target partition {part_path} must be at least 8 GiB.")
+
+    print(f"[1/4] Formatting {part_path} as FAT32 (label=JUMPOSWIN)...")
+    run_cmd(["mkfs.vfat", "-F32", "-n", "JUMPOSWIN", part_path])
+
+    MOUNT_ISO.mkdir(parents=True, exist_ok=True)
+    MOUNT_DST.mkdir(parents=True, exist_ok=True)
+    run_cmd(["mount", "-o", "loop,ro", str(iso_path), str(MOUNT_ISO)])
+    run_cmd(["mount", part_path, str(MOUNT_DST)])
+    try:
+        print("[2/4] Copying Windows installer files (splitting install.wim if > 4 GiB)...")
+        wim_src = MOUNT_ISO / "sources" / "install.wim"
+        split_needed = wim_src.exists() and needs_wim_split(wim_src.stat().st_size)
+        for item in MOUNT_ISO.iterdir():
+            dst = MOUNT_DST / item.name
+            if item.name.lower() == "sources" and split_needed:
+                dst.mkdir(parents=True, exist_ok=True)
+                for src_child in item.iterdir():
+                    if src_child.name.lower() == "install.wim":
+                        continue
+                    target = dst / src_child.name
+                    if src_child.is_dir():
+                        shutil.copytree(src_child, target)
+                    else:
+                        shutil.copy2(src_child, target)
+                run_cmd(["wimlib-imagex", "split", str(wim_src), str(dst / "install.swm"), "3800"])
+            elif item.is_dir():
+                shutil.copytree(item, dst)
+            else:
+                shutil.copy2(item, dst)
+
+        if not no_wifi_handoff:
+            ssid, psk = detect_active_linux_wifi()
+            if ssid:
+                scripts_dir = MOUNT_DST / "sources" / "$OEM$" / "$$" / "Setup" / "Scripts"
+                scripts_dir.mkdir(parents=True, exist_ok=True)
+                (scripts_dir / "jumpos-wifi.xml").write_text(build_windows_wlan_xml(ssid, psk), encoding="utf-8")
+                (scripts_dir / "SetupComplete.cmd").write_text(build_setup_complete_cmd(), encoding="utf-8")
+                print(f"[3/4] Staged self-deleting Wi-Fi profile XML for '{ssid}'.")
+            else:
+                print("[3/4] No active nmcli Wi-Fi connection detected; skipping Wi-Fi XML.")
+        else:
+            print("[3/4] Wi-Fi handoff skipped (--no-wifi-handoff).")
+    finally:
+        run_cmd(["umount", str(MOUNT_DST)], check=False)
+        run_cmd(["umount", str(MOUNT_ISO)], check=False)
+
+    print("[4/4] Creating one-time UEFI BootNext entry via efibootmgr...")
+    r_ef = run_cmd([
+        "efibootmgr", "--create",
+        "--disk", disk,
+        "--part", str(part_num),
+        "--label", BOOT_LABEL,
+        "--loader", r"\efi\boot\bootx64.efi",
+    ])
+    boot_num = parse_efibootmgr_created_num((r_ef.stdout or "") + "\n" + (r_ef.stderr or ""))
+    if not boot_num:
+        listing = run_cmd(["efibootmgr"]).stdout
+        boot_num = parse_efibootmgr_created_num(listing)
+    if not boot_num:
+        raise RuntimeError("Could not determine created UEFI boot number from efibootmgr.")
+    run_cmd(["efibootmgr", "--bootnext", boot_num])
+    print(f"DONE! Next reboot will launch Windows Setup ONCE (BootNext={boot_num}).")
+    return 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(prog="jumpos-winjump", description="Linux -> Windows No-USB UEFI jump helper")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("check", help="Check prerequisites (UEFI, efibootmgr, wimlib-imagex, nmcli)")
+
+    p_stage = sub.add_parser("stage", help="Stage a Windows ISO on a FAT32 partition and set BootNext")
+    p_stage.add_argument("--iso", required=True, help="Path to Windows 10/11 ISO")
+    p_stage.add_argument("--part", required=True, help="Dedicated FAT32 target partition (>= 8 GiB, e.g. /dev/sda3)")
+    p_stage.add_argument("--confirm", required=True, help="Exact partition name (e.g. sda3)")
+    p_stage.add_argument("--dry-run", action="store_true", help="Validate inputs without touching disk or NVRAM")
+    p_stage.add_argument("--no-wifi-handoff", action="store_true", help="Do not embed active Linux Wi-Fi profile XML")
+
+    args = parser.parse_args(argv)
+    try:
+        if args.cmd == "check":
+            print(json.dumps(check_prereqs(), indent=2))
+            return 0
+        if args.cmd == "stage":
+            return stage_windows(
+                iso_path=Path(args.iso),
+                part_path=args.part,
+                confirm=args.confirm,
+                dry_run=args.dry_run,
+                no_wifi_handoff=args.no_wifi_handoff,
+            )
+    except Exception as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

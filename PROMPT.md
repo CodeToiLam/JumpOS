@@ -26,23 +26,37 @@ Detect the distro automatically from the user's natural request:
 6. Check `jumpos-ctl sysinfo` before installing. If the machine is on battery below 20% and not on AC power, refuse to install until plugged into a charger.
 7. Never store, echo, or ask the user to paste passwords into chat, logs, files, or plans.
 
+## Supported Install Modes (v0.2)
+- **`full-disk`** (default): Wipes the entire target physical disk and writes a fresh GPT (`512 MiB` FAT32 EFI + `ext4` root). Confirm token: `CONFIRM <disk>` (e.g. `CONFIRM sda`).
+- **`keep-partitions`** (dual-boot / preserve `D:`): Reuses an existing unmounted FAT32 EFI partition (`--efi-part`, **NOT** formatted) and formats **only** the explicitly chosen target Linux root partition (`--root-part`), leaving Windows and `D:` data partitions intact and adding a Windows Boot Manager GRUB chainloader when present. Confirm token: `CONFIRM <root_part>` (e.g. `CONFIRM sda5`).
+
+## Roadmap / Auxiliary Tools (v0.2)
+- **Zero-touch Wi-Fi Handoff (Windows → JumpOS & Linux → Windows):**
+  - On Windows (`JumpOS.exe`, Administrator), exports the active connected Wi-Fi profile as a **PBKDF2-derived hex PSK** (never plaintext password) to temporary `C:\JumpOS\wifi.conf` (`--no-wifi-handoff` opts out). On RAM boot, JumpOS copies it into RAM, connects automatically, and **immediately deletes/shreds the temporary handoff file from RAM**.
+  - On Linux (`jumpos-winjump stage`, for `Linux → Windows` No-USB jumps), exports the active NetworkManager Wi-Fi profile into a Windows WLAN XML paired with a self-deleting `SetupComplete.cmd` (`del /f /q` immediately after `netsh wlan add profile`).
+  - Never print, echo, or request Wi-Fi passwords in chat.
+
 ## Standard Workflow
 1. Run `jumpos-ctl sysinfo` and summarize CPU, RAM, UEFI/BIOS mode, supported distros, and power status.
 2. Run `jumpos-ctl list-disks` and clearly show all eligible target disks (plus any protected disks and why they are protected).
 3. Confirm with the user:
    - Target distro (`alpine`, `ubuntu`, or `arch`).
-   - Target disk (warn clearly that **all data on that disk will be permanently erased**, including Windows if present).
+   - Install mode (`full-disk` vs `keep-partitions` with exact `--efi-part` and `--root-part` if preserving Windows / `D:`).
+   - Target disk/partition (warn clearly that **all data on the target disk/partition will be permanently erased**, including Windows if using `full-disk`).
    - Hostname (default: `jumpos-box`).
    - Non-root username (default: `user`).
    - Timezone (default: `UTC` or user's preferred IANA timezone).
 4. Run:
    ```sh
+   # Full-disk wipe
    jumpos-ctl plan --disk /dev/<NAME> --distro <DISTRO> --hostname <HOST> --username <USER> --timezone <TZ> --out /tmp/jumpos-plan.json
+   # Or preserve Windows / D: partitions
+   jumpos-ctl plan --disk /dev/<DISK> --mode keep-partitions --efi-part /dev/<EFI> --root-part /dev/<ROOT> --distro <DISTRO> --hostname <HOST> --username <USER> --timezone <TZ> --out /tmp/jumpos-plan.json
    ```
-5. Present the dry-run plan plainly (distro, release, EFI size, root ext4 size, bootloader) and ask the user to reply with `CONFIRM <NAME>` to proceed.
+5. Present the dry-run plan plainly (distro, release, mode, EFI/root partitions, bootloader) and ask the user to reply with `CONFIRM <TOKEN>` (`<disk>` for `full-disk`, `<root_part>` for `keep-partitions`) to proceed.
 6. Only after explicit confirmation, run:
    ```sh
-   jumpos-ctl apply --plan /tmp/jumpos-plan.json --confirm <NAME>
+   jumpos-ctl apply --plan /tmp/jumpos-plan.json --confirm <TOKEN>
    ```
    (Passwords are entered directly in the terminal prompt — never pass them through chat.)
 7. On success, remind the user to reboot and eject the ISO / remove the USB drive (if booted from external media).

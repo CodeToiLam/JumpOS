@@ -29,7 +29,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 MAX_TOOL_ROUNDS = 12
 DEFAULT_PROMPT_CANDIDATES = (
     Path("/opt/jumpos/PROMPT.md"),
@@ -61,6 +61,12 @@ PROVIDERS: Dict[str, Dict[str, str]] = {
         "base_url": "https://api.openai.com/v1",
         "model": "gpt-4.1-mini",
         "env_key": "OPENAI_API_KEY",
+    },
+    "gemini": {
+        "label": "Google AI Studio (Gemini OpenAI-compatible, free tier)",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "model": "gemini-2.5-flash",
+        "env_key": "GEMINI_API_KEY",
     },
     "custom": {
         "label": "Custom / Local (Ollama, vLLM, OpenAI-compatible gateway)",
@@ -135,6 +141,19 @@ TOOLS: List[Dict[str, Any]] = [
                     "out": {
                         "type": "string",
                         "description": "Output JSON plan path (default: /tmp/jumpos-plan.json).",
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["full-disk", "keep-partitions"],
+                        "description": "Install mode: 'full-disk' (default, erases entire disk) or 'keep-partitions' (preserves existing EFI/Windows/D: partitions and formats only root_part).",
+                    },
+                    "efi_part": {
+                        "type": "string",
+                        "description": "Existing FAT32 EFI partition path (required when mode='keep-partitions'), e.g. /dev/sda1.",
+                    },
+                    "root_part": {
+                        "type": "string",
+                        "description": "Existing target Linux root partition path to format (required when mode='keep-partitions'), e.g. /dev/sda5.",
                     },
                 },
                 "required": ["disk"],
@@ -295,6 +314,12 @@ def build_ctl_argv(ctl_bin: str, tool_name: str, args: Dict[str, Any]) -> Tuple[
             argv += ["--efi-mb", str(int(args["efi_mb"]))]
         if args.get("out"):
             argv += ["--out", str(args["out"]).strip()]
+        if args.get("mode"):
+            argv += ["--mode", str(args["mode"]).strip().lower()]
+        if args.get("efi_part"):
+            argv += ["--efi-part", str(args["efi_part"]).strip()]
+        if args.get("root_part"):
+            argv += ["--root-part", str(args["root_part"]).strip()]
         return argv, False
 
     if tool_name == "jumpos_apply":
@@ -330,13 +355,20 @@ def human_safety_gate(plan_path: str, confirm: str, input_fn: Callable[[str], st
             f"plan expects {expected!r}. Refusing to apply."
         )
 
+    mode = str(plan.get("mode") or "full-disk")
     expected_phrase = f"CONFIRM {expected}"
     print("\n" + "!" * 56)
-    print("  [SAFETY GATE] CONFIRM FULL DISK ERASE")
-    print(f"  Target disk : {disk_path} ({size_human}, {model})")
+    if mode == "keep-partitions":
+        print("  [SAFETY GATE] CONFIRM PARTITION FORMAT (KEEP-PARTITIONS)")
+        print(f"  Target part : {plan['partitions'][1]['path']} (disk {disk_path}, {size_human}, {model})")
+        print(f"  Preserved   : EFI {plan['partitions'][0]['path']} + all other partitions untouched")
+        print("  WARNING     : ALL DATA ON THE TARGET ROOT PARTITION WILL BE ERASED!")
+    else:
+        print("  [SAFETY GATE] CONFIRM FULL DISK ERASE")
+        print(f"  Target disk : {disk_path} ({size_human}, {model})")
+        print("  WARNING     : ALL DATA ON THIS DISK WILL BE PERMANENTLY ERASED!")
     print(f"  Plan file   : {plan_path}")
     print(f"  Hostname    : {plan.get('hostname')} | User: {plan.get('username')}")
-    print("  WARNING     : ALL DATA ON THIS DISK WILL BE PERMANENTLY ERASED!")
     print("!" * 56)
     try:
         typed = input_fn(f"Type '{expected_phrase}' to proceed (Enter to cancel): ").strip()
@@ -519,6 +551,7 @@ def resolve_config(args: argparse.Namespace) -> Tuple[str, str, str]:
         or os.environ.get("OPENROUTER_API_KEY")
         or os.environ.get("DEEPSEEK_API_KEY")
         or os.environ.get("NVIDIA_API_KEY")
+        or os.environ.get("GEMINI_API_KEY")
         or os.environ.get("OPENAI_API_KEY")
         or ""
     )
@@ -530,6 +563,7 @@ def resolve_config(args: argparse.Namespace) -> Tuple[str, str, str]:
         ("OPENROUTER_API_KEY", PROVIDERS["openrouter"]),
         ("DEEPSEEK_API_KEY", PROVIDERS["deepseek"]),
         ("NVIDIA_API_KEY", PROVIDERS["nvidia"]),
+        ("GEMINI_API_KEY", PROVIDERS["gemini"]),
         ("OPENAI_API_KEY", PROVIDERS["openai"]),
     ):
         if os.environ.get(key_name):

@@ -29,10 +29,11 @@ import urllib.request
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 DEFAULT_SERVER = "https://github.com/CodeToiLam/JumpOS/releases/latest/download"
 EFI_REL_DIR = Path("EFI") / "JumpOS"
 WIN_STAGE_DIR = Path("C:\\JumpOS")
+WIFI_HANDOFF_FILE = WIN_STAGE_DIR / "wifi.conf"
 BCD_STATE_FILE = WIN_STAGE_DIR / ".bcd-entry-id"
 MIN_ESP_FREE_BYTES = 50 * 1024 * 1024   # 50 MiB (payload ~38 MiB)
 MIN_C_FREE_BYTES = 600 * 1024 * 1024    # 600 MiB (payload ~361 MiB)
@@ -108,6 +109,102 @@ def parse_secure_boot_output(output: str) -> Optional[bool]:
     if s in ("false", "0"):
         return False
     return None
+
+
+def parse_connected_wifi_ssid(interfaces_output: str) -> Optional[str]:
+    """Parse active connected Wi-Fi SSID from `netsh wlan show interfaces`."""
+    in_connected = False
+    for raw in interfaces_output.splitlines():
+        line = raw.strip()
+        if re.match(r"^State\s*:\s*connected\b", line, re.IGNORECASE):
+            in_connected = True
+            continue
+        if in_connected:
+            m = re.match(r"^SSID\s*:\s*(.+)$", line, re.IGNORECASE)
+            if m:
+                ssid = m.group(1).strip()
+                if ssid and not any(ch in ssid for ch in ("\r", "\n", "\x00")):
+                    return ssid
+            if re.match(r"^State\s*:", line, re.IGNORECASE):
+                in_connected = False
+    return None
+
+
+def parse_wifi_profile_key(profile_output: str) -> Tuple[Optional[str], bool]:
+    """Parse (psk_or_none, supported) from `netsh wlan show profile name=... key=clear`."""
+    auth = ""
+    key: Optional[str] = None
+    for raw in profile_output.splitlines():
+        line = raw.strip()
+        m_auth = re.match(r"^Authentication\s*:\s*(.+)$", line, re.IGNORECASE)
+        if m_auth:
+            auth = m_auth.group(1).strip().lower()
+            continue
+        m_key = re.match(r"^Key Content\s*:\s*(.*)$", line, re.IGNORECASE)
+        if m_key:
+            key = m_key.group(1)
+    if "enterprise" in auth or "802.1x" in auth:
+        return None, False
+    if auth == "open" and not key:
+        return None, True
+    if key:
+        return key, True
+    return None, False
+
+
+def build_wpa_supplicant_conf(ssid: str, psk: Optional[str]) -> str:
+    """Build wpa_supplicant.conf using PBKDF2-derived hex PSK (never plaintext password)."""
+    if not ssid or any(ch in ssid for ch in ("\r", "\n", "\x00")):
+        raise ValueError("Invalid Wi-Fi SSID.")
+    ssid_esc = ssid.replace("\\", "\\\\").replace('"', '\\"')
+    lines = [
+        "ctrl_interface=/run/wpa_supplicant",
+        "update_config=0",
+        "network={",
+        f'    ssid="{ssid_esc}"',
+    ]
+    if psk is None:
+        lines.append("    key_mgmt=NONE")
+    else:
+        if any(ch in psk for ch in ("\r", "\n", "\x00")) or not (8 <= len(psk) <= 63):
+            raise ValueError("Invalid Wi-Fi passphrase length for WPA-PSK (must be 8-63 chars).")
+        derived_hex = hashlib.pbkdf2_hmac(
+            "sha1", psk.encode("utf-8"), ssid.encode("utf-8"), 4096, 32
+        ).hex()
+        lines.append(f"    psk={derived_hex}")
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
+def stage_wifi_handoff(stage_dir: Path, disabled: bool = False) -> Tuple[bool, str]:
+    """Export currently connected Wi-Fi credentials as PBKDF2-derived wpa_supplicant config.
+
+    Never prints or logs the plaintext Wi-Fi passphrase.
+    """
+    if disabled:
+        return False, "Skipped (--no-wifi-handoff)."
+    if os.name != "nt":
+        return False, "Skipped (non-Windows host)."
+    r_if = run_cmd(["netsh", "wlan", "show", "interfaces"])
+    if r_if.returncode != 0:
+        return False, "No Wi-Fi adapter/service detected."
+    ssid = parse_connected_wifi_ssid(r_if.stdout or "")
+    if not ssid:
+        return False, "No active Wi-Fi connection detected (Ethernet or offline)."
+    r_prof = run_cmd(["netsh", "wlan", "show", "profile", f"name={ssid}", "key=clear"])
+    if r_prof.returncode != 0:
+        return False, f"Could not read Wi-Fi profile for '{ssid}'."
+    psk, supported = parse_wifi_profile_key(r_prof.stdout or "")
+    if not supported:
+        return False, f"Wi-Fi '{ssid}' uses unsupported auth (e.g. WPA-Enterprise / 802.1X) or unavailable key."
+    try:
+        conf = build_wpa_supplicant_conf(ssid, psk)
+    except ValueError as exc:
+        return False, f"Skipped Wi-Fi handoff for '{ssid}': {exc}"
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    out = stage_dir / "wifi.conf"
+    out.write_text(conf, encoding="utf-8")
+    return True, f"Staged PBKDF2 Wi-Fi handoff for '{ssid}' -> {out} (no plaintext password saved)."
 
 
 def generate_grub_cfg(ntfs_uuid: str = "") -> str:
@@ -499,6 +596,7 @@ def install_jumpos(
     ignore_secure_boot: bool,
     ignore_bitlocker: bool,
     dry_run: bool,
+    no_wifi_handoff: bool = False,
 ) -> int:
     info = collect_checks()
     print_checks(info)
@@ -545,6 +643,9 @@ def install_jumpos(
     finally:
         unmount_esp(letter)
 
+    wifi_ok, wifi_msg = stage_wifi_handoff(WIN_STAGE_DIR, disabled=no_wifi_handoff)
+    print(f"  {'OK' if wifi_ok else '--'}: Wi-Fi handoff: {wifi_msg}")
+
     guid = schedule_one_time_boot()
     print(f"  OK: Scheduled one-time boot into JumpOS (GUID={guid}).")
     print("      If you power off and start again later, your machine boots back into Windows.")
@@ -587,6 +688,7 @@ def interactive_menu(args: argparse.Namespace) -> int:
                 ignore_secure_boot=args.ignore_secure_boot,
                 ignore_bitlocker=args.ignore_bitlocker,
                 dry_run=args.dry_run,
+                no_wifi_handoff=args.no_wifi_handoff,
             )
         if choice == "2":
             info = collect_checks()
@@ -621,6 +723,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--yes", "-y", action="store_true", help="Skip reboot confirmation prompt")
     p.add_argument("--ignore-secure-boot", action="store_true", help="Bypass Secure Boot check (advanced)")
     p.add_argument("--ignore-bitlocker", action="store_true", help="Bypass BitLocker check (advanced)")
+    p.add_argument("--no-wifi-handoff", action="store_true", help="Do not export active Windows Wi-Fi credentials to JumpOS")
     p.add_argument("--version", action="version", version=f"JumpOS.exe {VERSION}")
     args = p.parse_args(argv)
 
@@ -647,6 +750,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 ignore_secure_boot=args.ignore_secure_boot,
                 ignore_bitlocker=args.ignore_bitlocker,
                 dry_run=args.dry_run,
+                no_wifi_handoff=args.no_wifi_handoff,
             )
         return interactive_menu(args)
     except Exception as exc:
