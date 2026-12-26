@@ -4,10 +4,10 @@
 
 **A lightweight, 100%-RAM multi-distro OS installer powered by a sandboxed AI technician.**
 
-Boot straight from **Windows with no USB stick** (`JumpOS.exe`) or from a **hybrid BIOS/UEFI ISO** (`jumpos-v0.1.iso`), chat in plain English, and install **Alpine Linux**, **Ubuntu 24.04 LTS**, or **Arch Linux** — without ever giving an LLM raw destructive shell access.
+Boot straight from **Windows with no USB stick** (`JumpOS.exe`) or from a **hybrid BIOS/UEFI ISO** (`jumpos-v0.2.iso`), chat in plain English, and install **Alpine Linux**, **Ubuntu 24.04 LTS**, or **Arch Linux** (full-disk or **dual-boot keeping `D:`**) — or jump back from **Linux → Windows** with zero USB drives — without ever giving an LLM raw destructive shell access.
 
 <p>
-  <img src="https://img.shields.io/badge/version-v0.2.0--dev-2563eb?style=flat-square" alt="Version v0.2.0-dev" />
+  <img src="https://img.shields.io/badge/version-v0.2.0-2563eb?style=flat-square" alt="Version v0.2.0" />
   <img src="https://img.shields.io/badge/base-Alpine%203.25%20x86__64-0d597f?style=flat-square" alt="Base Alpine 3.25" />
   <img src="https://img.shields.io/badge/distros-Alpine%20%7C%20Ubuntu%2024.04%20%7C%20Arch-16a34a?style=flat-square" alt="Supported Distros" />
   <img src="https://img.shields.io/badge/runtime-100%25%20RAM-059669?style=flat-square" alt="100% RAM Runtime" />
@@ -72,7 +72,7 @@ Traditional OS installs need a spare USB drive, manual flashing tools, BIOS boot
 ```text
   [Windows PC] ── JumpOS.exe ──────┐
                                    ├──> UEFI / BIOS ──> Alpine 3.25 (tmpfs + modloop in RAM)
-  [USB / ISO]  ── jumpos-v0.1.iso ─┘                                │
+  [USB / ISO]  ── jumpos-v0.2.iso ─┘                                │
                                                                     ▼
                                                     Boot media UNMOUNTED (100% RAM)
                                                                     │
@@ -141,9 +141,9 @@ Traditional OS installs need a spare USB drive, manual flashing tools, BIOS boot
 3. `JumpOS.exe` disables Windows Fast Startup & Hibernation (`powercfg /h off`), places only **~38 MiB** (`vmlinuz-lts`, `initramfs-lts`, `grubx64.efi`, `grub.cfg`) in `\EFI\JumpOS\`, stages `modloop-lts` + `jumpos-nousb.apkovl.tar.gz` + offline `apks/` in `C:\JumpOS\`, and configures `bcdedit /set {fwbootmgr} bootsequence {id}`.
 4. On the next reboot, GRUB boots JumpOS, mounts `C:` **read-only** via `ntfs3` just long enough to copy `modloop-lts` into RAM, **unmounts `C:` completely**, and launches `jumpos-menu`.
 
-### Option B — Hybrid BIOS / UEFI USB or VM ISO (`jumpos-v0.1.iso`)
+### Option B — Hybrid BIOS / UEFI USB or VM ISO (`jumpos-v0.2.iso`)
 
-1. Write `jumpos-v0.1.iso` (`~430 MiB`, hybrid El Torito BIOS + UEFI) to a USB drive (Rufus, Ventoy, `dd`) or attach it to a VM.
+1. Write `jumpos-v0.2.iso` (`~430 MiB`, hybrid El Torito BIOS + UEFI) to a USB drive (Rufus, Ventoy, `dd`) or attach it to a VM.
 2. Boot it — **zero manual commands needed**:
    - Copies `modloop-lts` into RAM and unmounts the boot medium (you can safely unplug the USB once the menu appears).
    - Auto-logs in as `root` on `tty1`.
@@ -197,12 +197,12 @@ JumpOS applies defense in depth so an LLM mistake or prompt injection cannot sil
 <details>
 <summary><b>1. Will JumpOS erase my D: drive or other partitions?</b></summary>
 <br />
-In <b>v0.1</b>, <code>jumpos-ctl</code> wipes and repartitions an <b>entire physical disk</b> (GPT: 512 MiB FAT32 EFI + ext4 root).
+It depends on the mode you choose:
 <ul>
-  <li>If <code>D:</code> is a <b>partition on the same physical disk as <code>C:</code></b>, it <b>will be erased</b>.</li>
-  <li>If <code>D:</code> is a <b>separate physical drive</b>, it stays untouched (just target the OS drive when confirming <code>CONFIRM &lt;disk&gt;</code>).</li>
+  <li><b><code>--mode full-disk</code> (default):</b> Wipes and repartitions the entire physical disk. If <code>D:</code> shares the same physical drive as <code>C:</code>, it <b>will be erased</b>.</li>
+  <li><b><code>--mode keep-partitions</code> (new in v0.2.0):</b> Preserves your existing EFI partition, Windows, and <code>D:</code> data partitions untouched — formatting <b>only</b> the root partition you explicitly confirm (<code>CONFIRM &lt;root_part&gt;</code>) and adding a Windows Boot Manager GRUB chainloader when present.</li>
 </ul>
-Per-partition resizing and dual-boot support are planned for <b>v0.2</b>.
+Automated NTFS shrinking is planned for a future release.
 </details>
 
 <details>
@@ -240,7 +240,7 @@ Always keep laptops plugged in — <code>jumpos-ctl</code> blocks installs below
 <details>
 <summary><b>5. After switching to Linux, can JumpOS jump back to Windows without a USB?</b></summary>
 <br />
-Not yet in <b>v0.1</b>. Currently v0.1 supports <b>Windows → Linux</b> (No-USB via <code>JumpOS.exe</code>) and <b>Linux → Linux</b> (via ISO/USB or <code>bootstrap.sh</code>). <b>Linux → Windows</b> without a USB is on the <b>v0.2</b> roadmap.
+<b>Yes, starting in v0.2.0!</b> Run <code>jumpos-winjump</code> on Linux (or inside JumpOS Live RAM) with a local Windows 10/11 ISO and a dedicated <code>&gt;= 8 GiB</code> FAT32 partition. It automatically splits <code>sources/install.wim</code> when larger than 4 GiB using <code>wimlib-imagex</code>, optionally embeds a self-deleting Wi-Fi profile XML, and sets a one-time UEFI <code>BootNext</code> entry via <code>efibootmgr</code>.
 </details>
 
 ---
@@ -301,7 +301,7 @@ bash iso-build/build-iso.sh
 bash iso-build/build-nousb.sh
 ```
 
-> Release binaries (`JumpOS.exe`, `jumpos-v0.1.iso`, `modloop-lts`, `initramfs-nousb-lts`) are intentionally excluded from Git via `.gitignore`.
+> Release binaries (`JumpOS.exe`, `jumpos-v0.2.iso`, `modloop-lts`, `initramfs-nousb-lts`) are intentionally excluded from Git via `.gitignore`.
 
 ---
 
@@ -312,12 +312,12 @@ bash iso-build/build-nousb.sh
 - [x] **v0.1** — Sandboxed `jumpos-agent.py` (4-tool allowlist, `[SAFETY GATE]`, `getpass` isolation) + optional OpenCode Free
 - [x] **v0.1** — Multi-distro installs: **Alpine Linux 3.25**, **Ubuntu 24.04 LTS (`noble`)**, **Arch Linux**
 - [x] **v0.1.1** — Hot `/key`, `/model`, `/provider` commands & `60s` default timeout in `jumpos-agent`; return cleanly to `jumpos-menu` after exiting `[2] OpenCode Free`; GitHub Releases default source + `apks.tar.gz` support in `JumpOS.exe`
-- [x] **v0.2 (source ready, `main`)** — **Zero-touch Wi-Fi Handoff (Windows → JumpOS & Linux → Windows)**: `JumpOS.exe` exports the active connected Wi-Fi profile (via `netsh wlan show profiles name="<SSID>" key=clear`) into temporary `C:\JumpOS\wifi.conf` as a **PBKDF2-derived hex PSK** (never plaintext; `--no-wifi-handoff` opts out), copies it into RAM on boot, connects automatically, and **immediately deletes/shreds the RAM copy** (`C:\JumpOS\wifi.conf` is cleaned up by `JumpOS.exe --uninstall` or full-disk wipe since `/init` mounts `C:` read-only). `jumpos-winjump` embeds an active `nmcli` Wi-Fi XML with a self-deleting `SetupComplete.cmd` (`del /f /q` after `netsh wlan add profile`).
-- [x] **v0.2 (`main`, E2E-verified)** — **Keep-partition / dual-boot mode** (`jumpos-ctl plan --mode keep-partitions --efi-part ... --root-part ...`): preserves existing EFI + Windows/`D:` partitions, formats only the confirmed root partition (`CONFIRM <root_part>`), omits `--removable` on `grub-install`, and adds a Windows Boot Manager GRUB chainloader when present *(VM E2E verified: preserved `D:` NTFS sentinel + `bootmgfw.efi` + booted Alpine `jumpos-dual` without ISO; automated NTFS shrinking deferred)*.
-- [x] **v0.2 (`main`, E2E-verified)** — **`Linux → Windows` No-USB CLI** (`bin/jumpos-winjump`): FAT32 staging (`>= 8 GiB`), automatic `wimlib-imagex split` when `install.wim > 4 GiB`, self-deleting Wi-Fi XML handoff, and one-time `efibootmgr --bootnext` *(VM E2E verified with real 4.8 GiB `win11.iso`: split `install.swm` on FAT32, `BootNext=0005`, OVMF loaded & started `JumpOS Windows Setup` with no ISO attached; full Setup UI completion & Wi-Fi XML pending live hardware check)*.
-- [x] **v0.2 (source ready, `main`)** — **Google AI Studio (`gemini`) preset** in `jumpos-agent.py` (`GEMINI_API_KEY`, `gemini-2.5-flash` via OpenAI-compatible endpoint).
-- [x] **v0.2 (source ready, `main`)** — **GitHub Releases CI workflow** (`.github/workflows/release.yml`): automated unit tests, `JumpOS.exe` build, `SHA-256` checksum, and optional Authenticode signing when `WIN_CERT_PFX` / `WIN_CERT_PASS` secrets are configured.
-- [ ] **v0.2 Release** — Physical Wi-Fi handoff test, rebuild `v0.2` ISO (now bundling `wimlib` + `ntfs-3g-progs` in `mkimg.jumpos.sh`), automated safe NTFS shrinking, and cut tag `v0.2.0`.
+- [x] **v0.2.0** — **Zero-touch Wi-Fi Handoff (Windows → JumpOS & Linux → Windows)**: `JumpOS.exe` exports the active connected Wi-Fi profile (via `netsh wlan show profiles name="<SSID>" key=clear`) into temporary `C:\JumpOS\wifi.conf` as a **PBKDF2-derived hex PSK** (key derivation, not plaintext; `--no-wifi-handoff` opts out), copies it into RAM on boot, connects automatically, and **immediately deletes/shreds the RAM copy** (`C:\JumpOS\wifi.conf` is cleaned up by `JumpOS.exe --uninstall` or full-disk wipe since `/init` mounts `C:` read-only). `jumpos-winjump` embeds an active `nmcli` Wi-Fi XML with a self-deleting `SetupComplete.cmd` (`del /f /q` after `netsh wlan add profile`).
+- [x] **v0.2.0** — **Keep-partition / dual-boot mode** (`jumpos-ctl plan --mode keep-partitions --efi-part ... --root-part ...`): preserves existing EFI + Windows/`D:` partitions, formats only the confirmed root partition (`CONFIRM <root_part>`), omits `--removable` on `grub-install`, and adds a Windows Boot Manager GRUB chainloader when present *(VM E2E verified: preserved `D:` NTFS sentinel + `bootmgfw.efi` + booted Alpine `jumpos-dual` without ISO; automated NTFS shrinking deferred)*.
+- [x] **v0.2.0** — **`Linux → Windows` No-USB CLI** (`bin/jumpos-winjump`): FAT32 staging (`>= 8 GiB`), automatic `wimlib-imagex split` when `install.wim > 4 GiB`, self-deleting Wi-Fi XML handoff, and one-time `efibootmgr --bootnext` *(VM E2E verified with real 4.8 GiB `win11.iso`: split `install.swm` on FAT32, `BootNext=0005`, OVMF loaded & started `JumpOS Windows Setup` with no ISO attached; full Setup UI completion & Wi-Fi XML pending live hardware check)*.
+- [x] **v0.2.0** — **Google AI Studio (`gemini`) preset** in `jumpos-agent.py` (`GEMINI_API_KEY`, `gemini-2.5-flash` via OpenAI-compatible endpoint).
+- [x] **v0.2.0** — **GitHub Releases CI workflow** (`.github/workflows/release.yml`): automated unit tests, `JumpOS.exe` build, `SHA-256` checksum, and optional Authenticode signing when `WIN_CERT_PFX` / `WIN_CERT_PASS` secrets are configured.
+- [ ] **v0.3** — Physical Wi-Fi handoff validation, automated safe NTFS shrinking, and Windows Authenticode signing certificate.
 
 ---
 

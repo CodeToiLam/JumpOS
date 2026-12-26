@@ -55,8 +55,23 @@ jobs:
           $hash = (Get-FileHash "win-launcher/dist/JumpOS.exe" -Algorithm SHA256).Hash.ToLower()
           "$hash  JumpOS.exe" | Set-Content -Path "win-launcher/dist/JumpOS.exe.sha256" -NoNewline
           Get-Content "win-launcher/dist/JumpOS.exe.sha256"
-      - name: Upload assets to GitHub Release (tag pushes only)
+      - name: Check if release already has JumpOS.exe (preserve matching SHA256SUMS)
         if: startsWith(github.ref, 'refs/tags/v')
+        id: check_asset
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $existing = gh release view $tag --json assets --jq '.assets[].name' 2>$null
+          if ($existing -contains "JumpOS.exe") {
+            Write-Host "Release $tag already contains JumpOS.exe; skipping overwrite to preserve SHA256SUMS."
+            "skip=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          } else {
+            "skip=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          }
+      - name: Upload assets to GitHub Release (tag pushes only)
+        if: startsWith(github.ref, 'refs/tags/v') && steps.check_asset.outputs.skip != 'true'
         uses: softprops/action-gh-release@v2
         with:
           files: |

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-JumpOS.exe (No-USB Windows Boot Launcher) - v0.1
+JumpOS.exe (No-USB Windows Boot Launcher) - v0.2
 
-Downloads JumpOS v0.1 boot artifacts (or reads --local-dir), performs strict
+Downloads JumpOS v0.2 boot artifacts (or reads --local-dir), performs strict
 UEFI / Secure Boot / BitLocker / disk-space safety checks, disables Windows
 Fast Startup & Hibernation (`powercfg /h off`), places only ~38 MiB on the
 Windows EFI System Partition (`\\EFI\\JumpOS\\`), places `modloop-lts` +
@@ -217,7 +217,7 @@ def generate_grub_cfg(ntfs_uuid: str = "") -> str:
     return (
         "set timeout=2\n"
         "set default=0\n\n"
-        'menuentry "JumpOS v0.1 (Live RAM - No-USB)" {\n'
+        'menuentry "JumpOS v0.2 (Live RAM - No-USB)" {\n'
         f"    linux /EFI/JumpOS/vmlinuz-lts {cmdline}\n"
         "    initrd /EFI/JumpOS/initramfs-lts\n"
         "}\n"
@@ -528,7 +528,7 @@ def schedule_one_time_boot() -> str:
     """Create a UEFI boot entry via `bcdedit /copy {bootmgr}` and schedule one-time bootsequence."""
     remove_bcd_entry()
 
-    r_copy = run_cmd(["bcdedit", "/copy", "{bootmgr}", "/d", "JumpOS v0.1 (Live RAM)"])
+    r_copy = run_cmd(["bcdedit", "/copy", "{bootmgr}", "/d", "JumpOS v0.2 (Live RAM)"])
     if r_copy.returncode != 0:
         raise RuntimeError(f"bcdedit /copy failed: {r_copy.stderr or r_copy.stdout}")
     guid = parse_bcd_guid((r_copy.stdout or "") + "\n" + (r_copy.stderr or ""))
@@ -650,20 +650,20 @@ def install_jumpos(
     print(f"  OK: Scheduled one-time boot into JumpOS (GUID={guid}).")
     print("      If you power off and start again later, your machine boots back into Windows.")
 
-    print("\n[4/4] Ready to boot into JumpOS v0.1 (Live RAM - No-USB)!")
+    print("\n[4/4] Ready to boot into JumpOS v0.2 (Live RAM - No-USB)!")
     if no_reboot:
         print("  Skipping automatic reboot (--no-reboot). Restart Windows when ready.")
         return 0
 
     if not auto_yes:
-        ans = input("\nReboot now into JumpOS v0.1? [y/N]: ").strip().lower()
+        ans = input("\nReboot now into JumpOS v0.2? [y/N]: ").strip().lower()
         if ans not in ("y", "yes"):
             print("  Reboot cancelled. Your next restart will boot JumpOS once.")
             print("  To remove it instead, run: JumpOS.exe --uninstall")
             return 0
 
     print("Rebooting in 3 seconds...")
-    run_cmd(["shutdown", "/r", "/t", "3", "/c", "Rebooting into JumpOS v0.1 (one-time)"])
+    run_cmd(["shutdown", "/r", "/t", "3", "/c", "Rebooting into JumpOS v0.2 (one-time)"])
     return 0
 
 
@@ -674,7 +674,7 @@ def interactive_menu(args: argparse.Namespace) -> int:
         print("============================================================")
         print(f"  Release source : {args.local_dir if args.local_dir else args.server}")
         print("")
-        print("  [1] Install & reboot into JumpOS v0.1 (one-time boot)")
+        print("  [1] Install & reboot into JumpOS v0.2 (one-time boot)")
         print("  [2] Run safety checks only (UEFI / Secure Boot / BitLocker)")
         print("  [3] Uninstall JumpOS Boot (--uninstall)")
         print("  [4] Exit")
@@ -711,9 +711,9 @@ def interactive_menu(args: argparse.Namespace) -> int:
 def main(argv: Optional[List[str]] = None) -> int:
     p = argparse.ArgumentParser(
         prog="JumpOS.exe",
-        description="JumpOS v0.1 No-USB Windows UEFI Launcher",
+        description="JumpOS v0.2 No-USB Windows UEFI Launcher",
     )
-    p.add_argument("--server", default=DEFAULT_SERVER, help="URL of the JumpOS v0.1 release directory")
+    p.add_argument("--server", default=DEFAULT_SERVER, help="URL of the JumpOS v0.2 release directory")
     p.add_argument("--local-dir", help="Use a local release directory instead of HTTP download")
     p.add_argument("--check-only", action="store_true", help="Run read-only safety checks and exit")
     p.add_argument("--dry-run", action="store_true", help="Run checks and simulate actions without making changes")

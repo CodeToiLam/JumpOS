@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# build-nousb.sh - Generate Step 4 No-USB artifacts (initramfs-nousb-lts, grubx64.efi, jumpos-nousb.apkovl.tar.gz)
+# build-nousb.sh - Generate No-USB artifacts (initramfs-nousb-lts, grubx64.efi, jumpos-nousb.apkovl.tar.gz, apks.tar.gz)
 set -euo pipefail
 
 JUMPOS_SRC="${1:-/home/tungpc/jumpos-lab/src}"
 ISO_BUILD_DIR="${2:-/home/tungpc/jumpos-lab/iso-build}"
-OUT_DIR="${3:-/home/tungpc/jumpos-lab/releases/v0.1}"
+OUT_DIR="${3:-/home/tungpc/jumpos-lab/releases/v0.2}"
+ISO_NAME="${4:-jumpos-v0.2.iso}"
 
-echo "=== Building Step 4 No-USB artifacts in $OUT_DIR ==="
+echo "=== Building No-USB artifacts in $OUT_DIR (ISO=${ISO_NAME}) ==="
 docker run --rm \
+    -e ISO_NAME="$ISO_NAME" \
     -v "$JUMPOS_SRC:/work/src:ro" \
     -v "$ISO_BUILD_DIR:/work/iso-build:ro" \
     -v "$OUT_DIR:/out" \
@@ -158,17 +160,20 @@ grub-mkimage \
     --compression=xz \
     all_video disk part_gpt part_msdos linux normal configfile search search_label search_fs_uuid search_fs_file efi_gop fat ntfs iso9660 cat echo ls test true help gzio
 
-# Rebuild jumpos-nousb.apkovl.tar.gz with latest English JumpOS scripts, PROMPT.md, and 15s wait_for_lan menu
+# Rebuild jumpos-nousb.apkovl.tar.gz with latest JumpOS scripts, PROMPT.md, and menu
 mkdir -p /tmp/orig_ovl
 tar -xzf /out/jumpos.apkovl.tar.gz -C /tmp/orig_ovl
 cp /work/src/bin/jumpos-ctl /tmp/orig_ovl/opt/jumpos/bin/jumpos-ctl
 cp /work/src/bin/jumpos-agent.py /tmp/orig_ovl/opt/jumpos/bin/jumpos-agent.py
+cp /work/src/bin/jumpos-winjump /tmp/orig_ovl/opt/jumpos/bin/jumpos-winjump
 cp /work/src/PROMPT.md /tmp/orig_ovl/opt/jumpos/PROMPT.md
 cp /work/iso-build/jumpos-menu /tmp/orig_ovl/usr/local/bin/jumpos-menu
 cp /work/iso-build/jumpos-wifi-setup /tmp/orig_ovl/usr/local/bin/jumpos-wifi-setup
+ln -sf /opt/jumpos/bin/jumpos-winjump /tmp/orig_ovl/usr/local/bin/jumpos-winjump
 chmod 0755 \
     /tmp/orig_ovl/opt/jumpos/bin/jumpos-ctl \
     /tmp/orig_ovl/opt/jumpos/bin/jumpos-agent.py \
+    /tmp/orig_ovl/opt/jumpos/bin/jumpos-winjump \
     /tmp/orig_ovl/usr/local/bin/jumpos-menu \
     /tmp/orig_ovl/usr/local/bin/jumpos-wifi-setup
 chmod 0644 /tmp/orig_ovl/opt/jumpos/PROMPT.md
@@ -183,9 +188,9 @@ if [ -d /out/apks ]; then
     chmod 644 /out/apks.tar.gz
 fi
 
-# Update SHA256SUMS (append/regenerate cleanly)
+# Update SHA256SUMS (regenerate cleanly for ISO_NAME)
 cd /out
-SUM_FILES="jumpos-v0.1.iso vmlinuz-lts initramfs-lts initramfs-nousb-lts modloop-lts grubx64.efi jumpos.apkovl.tar.gz jumpos-nousb.apkovl.tar.gz"
+SUM_FILES="${ISO_NAME} vmlinuz-lts initramfs-lts initramfs-nousb-lts modloop-lts grubx64.efi jumpos.apkovl.tar.gz jumpos-nousb.apkovl.tar.gz"
 [ -f apks.tar.gz ] && SUM_FILES="$SUM_FILES apks.tar.gz"
 sha256sum $SUM_FILES > SHA256SUMS
 ls -lh /out/vmlinuz-lts /out/initramfs-nousb-lts /out/grubx64.efi /out/modloop-lts /out/jumpos-nousb.apkovl.tar.gz

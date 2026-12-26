@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
-# build-in-docker.sh - Build JumpOS v0.1 custom hybrid BIOS+UEFI Alpine ISO + boot artifacts
+# build-iso.sh - Build JumpOS v0.2 custom hybrid BIOS+UEFI Alpine ISO + boot artifacts
 set -euo pipefail
 
 JUMPOS_SRC="${1:-/home/tungpc/jumpos-lab/src}"
 ISO_BUILD_DIR="${2:-/home/tungpc/jumpos-lab/iso-build}"
-OUT_DIR="${3:-/home/tungpc/jumpos-lab/releases/v0.1}"
+OUT_DIR="${3:-/home/tungpc/jumpos-lab/releases/v0.2}"
+ISO_NAME="${4:-jumpos-v0.2.iso}"
 
 mkdir -p "$OUT_DIR"
 
-echo "=== Building jumpos-v0.1.iso inside alpine:3.25 container ==="
+echo "=== Building ${ISO_NAME} inside alpine:3.25 container ==="
 docker run --rm \
+    -e ISO_NAME="$ISO_NAME" \
     -v "$JUMPOS_SRC:/work/src:ro" \
     -v "$ISO_BUILD_DIR:/work/iso-build:ro" \
     -v "$OUT_DIR:/out" \
@@ -64,12 +66,12 @@ su -s /bin/sh builder -c "
 
 RAW_ISO="$(ls /tmp/iso-out/alpine-jumpos-*.iso | head -n 1)"
 echo "Built raw ISO: $RAW_ISO"
-cp "$RAW_ISO" /out/jumpos-v0.1.iso
+cp "$RAW_ISO" "/out/${ISO_NAME}"
 
-echo "[5/5] Extracting Step 4 No-USB boot artifacts..."
+echo "[5/5] Extracting No-USB boot artifacts..."
 rm -rf /out/boot /out/apks /out/jumpos.apkovl.tar.gz /out/BOOT-INFO.txt /out/SHA256SUMS
 mkdir -p /out/boot
-xorriso -osirrox on -indev /out/jumpos-v0.1.iso \
+xorriso -osirrox on -indev "/out/${ISO_NAME}" \
     -extract /boot/vmlinuz-lts /out/boot/vmlinuz-lts \
     -extract /boot/initramfs-lts /out/boot/initramfs-lts \
     -extract /boot/modloop-lts /out/boot/modloop-lts \
@@ -78,35 +80,36 @@ xorriso -osirrox on -indev /out/jumpos-v0.1.iso \
     -extract /boot/grub/grub.cfg /out/boot/grub.cfg \
     -extract /boot/syslinux/syslinux.cfg /out/boot/syslinux.cfg
 
-# Also copy top-level convenience symlinks/files in /out/
+# Also copy top-level convenience files in /out/
 cp /out/boot/vmlinuz-lts /out/vmlinuz-lts
 cp /out/boot/initramfs-lts /out/initramfs-lts
 cp /out/boot/modloop-lts /out/modloop-lts
 
 cat > /out/BOOT-INFO.txt <<EOF
-JumpOS v0.1 Release Artifacts (Alpine Linux 3.25 x86_64)
-=========================================================
-ISO (Hybrid BIOS + UEFI) : jumpos-v0.1.iso
+JumpOS v0.2.0 Release Artifacts (Alpine Linux 3.25 x86_64)
+===========================================================
+ISO (Hybrid BIOS + UEFI) : ${ISO_NAME}
 Kernel                   : vmlinuz-lts (also boot/vmlinuz-lts)
 Initramfs                : initramfs-lts (also boot/initramfs-lts)
 Modules/Firmware SquashFS: modloop-lts (also boot/modloop-lts)
 JumpOS Overlay           : jumpos.apkovl.tar.gz
 Offline Package Repo     : apks/x86_64/
 
-Recommended Kernel Cmdline (for Step 4 JumpOS.exe / GRUB):
-  modules=loop,squashfs,sd-mod,usb-storage quiet
+Recommended Kernel Cmdline (for JumpOS.exe / GRUB):
+  modules=loop,squashfs,ntfs3,sd-mod,usb-storage,nvme,virtio_blk modloop=JumpOS/modloop-lts modloop_verify=no jumpos_nousb=1 quiet
 
 Notes:
   - Root runs 100% in RAM (tmpfs).
   - OpenRC service jumpos-ramcopy copies modloop-lts to RAM and unmounts /media/*.
-  - Auto-login root on tty1, auto-DHCP via dhcpcd, Wi-Fi menu if offline, auto-launch jumpos-menu.
+  - Auto-login root on tty1, auto-DHCP via dhcpcd, Zero-touch Wi-Fi Handoff / Wi-Fi menu if offline, auto-launch jumpos-menu.
+  - Bundles wimlib and ntfs-3g-progs offline for jumpos-winjump and NTFS tools.
 EOF
 
 echo "=== ISO El Torito / Partition Inspection ==="
-xorriso -indev /out/jumpos-v0.1.iso -report_el_torito plain -report_system_area plain 2>&1 || true
+xorriso -indev "/out/${ISO_NAME}" -report_el_torito plain -report_system_area plain 2>&1 || true
 
 cd /out
-sha256sum jumpos-v0.1.iso vmlinuz-lts initramfs-lts modloop-lts jumpos.apkovl.tar.gz > SHA256SUMS
+sha256sum "${ISO_NAME}" vmlinuz-lts initramfs-lts modloop-lts jumpos.apkovl.tar.gz > SHA256SUMS
 chmod -R a+rX /out
 ls -lh /out /out/boot
 cat /out/SHA256SUMS

@@ -91,7 +91,7 @@ print_banner() {
     [ -z "$IPS" ] && IPS="(no IP)"
     echo ""
     echo "========================================================="
-    echo "  JumpOS v0.1 - AI-Assisted Safe OS Installer (Live RAM)"
+    echo "  JumpOS v0.2 - AI-Assisted Safe OS Installer (Live RAM)"
     echo "========================================================="
     echo "  Boot mode : ${BOOT_MODE} | ${RAM_MODE}"
     echo "  Network   : ${NET_STATUS} | ${IPS}"
