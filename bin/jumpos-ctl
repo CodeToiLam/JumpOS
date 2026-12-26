@@ -1,0 +1,1006 @@
+#!/usr/bin/env python3
+"""
+jumpos-ctl: Safe, deterministic multi-distro OS installer CLI for JumpOS (v0.1).
+
+Supports installing:
+  - alpine (Alpine Linux, default)
+  - ubuntu (Ubuntu 24.04 LTS / noble via debootstrap)
+  - arch   (Arch Linux via archlinux-bootstrap + pacstrap)
+
+Uses only Python 3 standard library. Enforces explicit disk safety guards,
+dry-run JSON plans, and explicit confirmation tokens before writing anything.
+"""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+VERSION = "0.2.0"
+SUPPORTED_DISTROS = ("alpine", "ubuntu", "arch")
+MIN_DISK_BYTES = 4 * 1024 * 1024 * 1024      # 4 GiB minimum for Alpine
+MIN_DISK_BYTES_LARGE = 10 * 1024 * 1024 * 1024  # 10 GiB minimum for Ubuntu / Arch
+EFI_GPT_GUID = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
+LINUX_ROOT_GPT_GUID = "0FC63DAF-8483-4772-8E79-3D69D8477DE4"
+ALPINE_DEFAULT_REPO = "https://dl-cdn.alpinelinux.org/alpine/latest-stable"
+UBUNTU_DEFAULT_MIRROR = "http://archive.ubuntu.com/ubuntu"
+UBUNTU_DEFAULT_RELEASE = "noble"
+ARCH_BOOTSTRAP_URL = "https://geo.mirror.pkgbuild.com/iso/latest/archlinux-bootstrap-x86_64.tar.zst"
+MOUNT_ROOT = Path("/mnt/jumpos")
+LOG_PATH = Path("/tmp/jumpos-apply.log")
+
+ALPINE_PACKAGES = [
+    "alpine-base",
+    "linux-lts",
+    "linux-firmware-none",
+    "mkinitfs",
+    "e2fsprogs",
+    "dosfstools",
+    "grub",
+    "grub-efi",
+    "efibootmgr",
+    "openrc",
+    "openssh",
+    "dhcpcd",
+    "sudo",
+    "nano",
+    "ca-certificates",
+    "tzdata",
+]
+
+UBUNTU_DEBOOTSTRAP_INCLUDE = [
+    "systemd-sysv",
+    "sudo",
+    "openssh-server",
+    "ca-certificates",
+    "tzdata",
+    "locales",
+    "dbus",
+    "iproute2",
+]
+
+UBUNTU_PACKAGES = [
+    "linux-image-generic",
+    "initramfs-tools",
+    "grub-efi-amd64",
+    "efibootmgr",
+    "dosfstools",
+    "e2fsprogs",
+    "systemd-resolved",
+    "openssh-server",
+    "sudo",
+    "locales",
+    "nano",
+]
+
+ARCH_PACKAGES = [
+    "base",
+    "linux",
+    "linux-firmware",
+    "grub",
+    "efibootmgr",
+    "networkmanager",
+    "sudo",
+    "openssh",
+    "nano",
+]
+
+
+def log_status(message: str, is_error: bool = False) -> None:
+    """Print progress/errors and append non-secret status lines to LOG_PATH."""
+    stream = sys.stderr if is_error else sys.stdout
+    print(message, file=stream, flush=True)
+    try:
+        with LOG_PATH.open("a", encoding="utf-8") as fh:
+            fh.write(message + "\n")
+    except OSError:
+        pass
+
+
+def detect_default_alpine_repo() -> str:
+    """Match live Alpine major.minor repo when running on Alpine, else latest-stable."""
+    rel = read_text_safe(Path("/etc/alpine-release"))
+    if rel:
+        parts = rel.split(".")
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+            return f"https://dl-cdn.alpinelinux.org/alpine/v{parts[0]}.{parts[1]}"
+    return ALPINE_DEFAULT_REPO
+
+
+def run_cmd(
+    cmd: List[str],
+    check: bool = True,
+    input_text: Optional[str] = None,
+    env: Optional[Dict[str, str]] = None,
+) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        cmd,
+        input=input_text,
+        text=True,
+        capture_output=True,
+        check=check,
+        env=env,
+    )
+
+
+def human_bytes(num: int) -> str:
+    value = float(num)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if value < 1024.0 or unit == "TiB":
+            return f"{value:.1f} {unit}"
+        value /= 1024.0
+    return f"{num} B"
+
+
+def is_valid_hostname(name: str) -> bool:
+    if not name or len(name) > 63:
+        return False
+    allowed = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-")
+    return all(ch in allowed for ch in name) and not name.startswith("-") and not name.endswith("-")
+
+
+def is_valid_username(name: str) -> bool:
+    if not name or len(name) > 32:
+        return False
+    if name == "root":
+        return False
+    first_ok = name[0].isalpha() or name[0] == "_"
+    rest_ok = all(ch.isalnum() or ch in ("_", "-") for ch in name)
+    return first_ok and rest_ok
+
+
+def read_text_safe(path: Path) -> Optional[str]:
+    try:
+        return path.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        return None
+
+
+def detect_power() -> Dict[str, Any]:
+    power_dir = Path("/sys/class/power_supply")
+    info: Dict[str, Any] = {"on_ac": True, "battery_percent": None, "has_battery": False}
+    if not power_dir.exists():
+        return info
+    ac_online = []
+    bat_caps = []
+    for entry in power_dir.iterdir():
+        ptype = read_text_safe(entry / "type")
+        if ptype == "Mains":
+            val = read_text_safe(entry / "online")
+            if val is not None:
+                ac_online.append(val == "1")
+        elif ptype == "Battery":
+            info["has_battery"] = True
+            cap = read_text_safe(entry / "capacity")
+            if cap and cap.isdigit():
+                bat_caps.append(int(cap))
+    if ac_online:
+        info["on_ac"] = any(ac_online)
+    if bat_caps:
+        info["battery_percent"] = min(bat_caps)
+    return info
+
+
+def get_sysinfo() -> Dict[str, Any]:
+    mem_total = None
+    mem_avail = None
+    meminfo = read_text_safe(Path("/proc/meminfo"))
+    if meminfo:
+        for line in meminfo.splitlines():
+            if line.startswith("MemTotal:"):
+                mem_total = int(line.split()[1]) * 1024
+            elif line.startswith("MemAvailable:"):
+                mem_avail = int(line.split()[1]) * 1024
+    return {
+        "jumpos_ctl_version": VERSION,
+        "supported_distros": list(SUPPORTED_DISTROS),
+        "arch": platform.machine(),
+        "kernel": platform.release(),
+        "cpus": os.cpu_count() or 1,
+        "boot_mode": "UEFI" if Path("/sys/firmware/efi").exists() else "BIOS",
+        "ram_total_bytes": mem_total,
+        "ram_total_human": human_bytes(mem_total) if mem_total else "unknown",
+        "ram_available_bytes": mem_avail,
+        "ram_available_human": human_bytes(mem_avail) if mem_avail else "unknown",
+        "power": detect_power(),
+        "is_root": (os.geteuid() == 0) if hasattr(os, "geteuid") else False,
+    }
+
+
+def classify_disks(lsblk_data: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Classify block devices from `lsblk -J -b` JSON output."""
+    disks: List[Dict[str, Any]] = []
+    for dev in lsblk_data.get("blockdevices", []):
+        dtype = (dev.get("type") or "").lower()
+        name = dev.get("name") or ""
+        path = dev.get("path") or f"/dev/{name}"
+        if dtype != "disk":
+            continue
+
+        children = dev.get("children") or []
+        mounts: List[str] = []
+        fstypes: List[str] = []
+        for m in dev.get("mountpoints") or []:
+            if m:
+                mounts.append(m)
+        if dev.get("fstype"):
+            fstypes.append(str(dev.get("fstype")))
+        for ch in children:
+            for m in ch.get("mountpoints") or []:
+                if m:
+                    mounts.append(m)
+            if ch.get("fstype"):
+                fstypes.append(str(ch.get("fstype")))
+
+        size_bytes = int(dev.get("size") or 0)
+        reasons: List[str] = []
+        if name.startswith(("loop", "ram", "zram", "sr", "fd", "nbd")):
+            reasons.append("virtual_or_optical")
+        if "/" in mounts:
+            reasons.append("holds_root_fs")
+        if any(m in ("/boot", "/boot/efi", "/media/cdrom", "/.modloop") for m in mounts):
+            reasons.append("holds_boot_or_live_media")
+        if "iso9660" in fstypes:
+            reasons.append("iso9660_media")
+        if bool(dev.get("ro")):
+            reasons.append("read_only")
+        if size_bytes < MIN_DISK_BYTES:
+            reasons.append(f"too_small_min_{human_bytes(MIN_DISK_BYTES)}")
+
+        disks.append(
+            {
+                "name": name,
+                "path": path,
+                "size_bytes": size_bytes,
+                "size_human": human_bytes(size_bytes),
+                "model": (dev.get("model") or "").strip() or "unknown",
+                "transport": (dev.get("tran") or "").strip() or "unknown",
+                "removable": bool(dev.get("rm")),
+                "mounts": sorted(set(mounts)),
+                "partitions": [
+                    {
+                        "name": c.get("name"),
+                        "path": c.get("path") or f"/dev/{c.get('name')}",
+                        "size_human": human_bytes(int(c.get("size") or 0)),
+                        "fstype": c.get("fstype"),
+                        "mountpoints": [m for m in (c.get("mountpoints") or []) if m],
+                    }
+                    for c in children
+                ],
+                "protected": len(reasons) > 0,
+                "protection_reasons": reasons,
+            }
+        )
+    return disks
+
+
+def list_disks() -> List[Dict[str, Any]]:
+    if not shutil.which("lsblk"):
+        raise RuntimeError("lsblk not found. Install util-linux first.")
+    res = run_cmd(
+        [
+            "lsblk",
+            "-J",
+            "-b",
+            "-o",
+            "NAME,PATH,SIZE,TYPE,TRAN,MODEL,RM,RO,MOUNTPOINTS,FSTYPE",
+        ]
+    )
+    data = json.loads(res.stdout)
+    return classify_disks(data)
+
+
+def partition_paths(disk_path: str) -> Tuple[str, str]:
+    """Return (efi_part, root_part) matching Linux naming rules."""
+    base = Path(disk_path).name
+    sep = "p" if base[-1].isdigit() else ""
+    return f"{disk_path}{sep}1", f"{disk_path}{sep}2"
+
+
+def build_plan(
+    disk_entry: Dict[str, Any],
+    hostname: str,
+    username: str,
+    timezone: str,
+    efi_mb: int,
+    boot_mode: str,
+    repo_url: str,
+    distro: str = "alpine",
+    release: str = "",
+) -> Dict[str, Any]:
+    distro_norm = (distro or "alpine").strip().lower()
+    if distro_norm not in SUPPORTED_DISTROS:
+        raise ValueError(f"Unsupported distro {distro!r}. Choose one of: {', '.join(SUPPORTED_DISTROS)}")
+    if disk_entry.get("protected"):
+        reasons = ", ".join(disk_entry.get("protection_reasons") or ["protected"])
+        raise ValueError(f"Refusing to plan protected disk {disk_entry['path']}: {reasons}")
+    if boot_mode != "UEFI":
+        raise ValueError("JumpOS only supports UEFI boot mode (enable OVMF/UEFI in VM or BIOS).")
+    if not is_valid_hostname(hostname):
+        raise ValueError(f"Invalid hostname: {hostname!r}")
+    if not is_valid_username(username):
+        raise ValueError(f"Invalid username: {username!r} (must not be 'root')")
+    if not (256 <= efi_mb <= 2048):
+        raise ValueError("EFI partition size must be between 256 and 2048 MiB.")
+    if distro_norm in ("ubuntu", "arch") and disk_entry["size_bytes"] < MIN_DISK_BYTES_LARGE:
+        raise ValueError(
+            f"Disk {disk_entry['path']} ({disk_entry['size_human']}) is too small for {distro_norm}; "
+            f"minimum is {human_bytes(MIN_DISK_BYTES_LARGE)}."
+        )
+
+    if distro_norm == "alpine":
+        os_name = "alpine-linux"
+        eff_release = release or "alpine-3.25"
+        eff_repo = repo_url.rstrip("/")
+        pkgs = list(ALPINE_PACKAGES)
+    elif distro_norm == "ubuntu":
+        os_name = "ubuntu-linux"
+        eff_release = release or UBUNTU_DEFAULT_RELEASE
+        eff_repo = (repo_url if "ubuntu" in repo_url else UBUNTU_DEFAULT_MIRROR).rstrip("/")
+        pkgs = list(UBUNTU_PACKAGES)
+    else:
+        os_name = "arch-linux"
+        eff_release = release or "rolling"
+        eff_repo = repo_url if repo_url.endswith(".tar.zst") else ARCH_BOOTSTRAP_URL
+        pkgs = list(ARCH_PACKAGES)
+
+    disk_path = disk_entry["path"]
+    p1, p2 = partition_paths(disk_path)
+    root_bytes = disk_entry["size_bytes"] - (efi_mb + 4) * 1024 * 1024
+
+    return {
+        "schema": "jumpos-plan/v1",
+        "plan_id": str(uuid.uuid4()),
+        "distro": distro_norm,
+        "os": os_name,
+        "release": eff_release,
+        "repo_url": eff_repo,
+        "boot_mode": boot_mode,
+        "bootloader": "grub-efi",
+        "target_disk": disk_path,
+        "target_disk_name": disk_entry["name"],
+        "target_disk_size_bytes": disk_entry["size_bytes"],
+        "target_disk_size_human": disk_entry["size_human"],
+        "target_disk_model": disk_entry["model"],
+        "confirm_token": disk_entry["name"],
+        "hostname": hostname,
+        "username": username,
+        "timezone": timezone,
+        "partitions": [
+            {
+                "index": 1,
+                "path": p1,
+                "label": "EFI",
+                "size_mb": efi_mb,
+                "fstype": "vfat",
+                "mount": "/boot/efi",
+                "gpt_type": EFI_GPT_GUID,
+            },
+            {
+                "index": 2,
+                "path": p2,
+                "label": "ROOT",
+                "size_human": human_bytes(max(root_bytes, 0)),
+                "fstype": "ext4",
+                "mount": "/",
+                "gpt_type": LINUX_ROOT_GPT_GUID,
+            },
+        ],
+        "packages": pkgs,
+    }
+
+
+def validate_confirm(plan: Dict[str, Any], confirm: str) -> None:
+    expected = plan.get("confirm_token") or plan.get("target_disk_name")
+    if not expected or confirm != expected:
+        raise ValueError(
+            f"Confirmation mismatch: got {confirm!r}, expected exact disk name {expected!r}. Aborting."
+        )
+
+
+def check_required_tools(distro: str) -> List[str]:
+    needed = ["sfdisk", "wipefs", "mkfs.vfat", "mkfs.ext4", "blkid", "mount", "umount", "chroot"]
+    if distro == "alpine":
+        needed += ["apk"]
+    elif distro == "ubuntu":
+        needed += ["debootstrap", "dpkg", "perl"]
+    elif distro == "arch":
+        needed += ["curl", "tar", "zstd"]
+    return [t for t in needed if not shutil.which(t)]
+
+
+def generate_sfdisk_script(plan: Dict[str, Any]) -> str:
+    efi = plan["partitions"][0]
+    root = plan["partitions"][1]
+    return "\n".join(
+        [
+            "label: gpt",
+            f"size={efi['size_mb']}MiB, type={efi['gpt_type']}, name=EFI",
+            f"type={root['gpt_type']}, name=ROOT",
+            "",
+        ]
+    )
+
+
+def get_part_uuid(part_path: str) -> str:
+    res = run_cmd(["blkid", "-s", "UUID", "-o", "value", part_path])
+    uid = res.stdout.strip()
+    if not uid:
+        raise RuntimeError(f"Could not read UUID of {part_path}")
+    return uid
+
+
+def write_common_fstab(root: Path, root_uuid: str, efi_uuid: str) -> None:
+    (root / "etc" / "fstab").write_text(
+        f"UUID={root_uuid}\t/\text4\trw,relatime\t0 1\n"
+        f"UUID={efi_uuid}\t/boot/efi\tvfat\trw,relatime,fmask=0022,dmask=0022\t0 2\n",
+        encoding="utf-8",
+    )
+
+
+def write_common_hosts(root: Path, hostname: str) -> None:
+    (root / "etc" / "hostname").write_text(hostname + "\n", encoding="utf-8")
+    (root / "etc" / "hosts").write_text(
+        f"127.0.0.1\tlocalhost\n127.0.1.1\t{hostname}\n::1\t\tlocalhost ip6-localhost ip6-loopback\n",
+        encoding="utf-8",
+    )
+
+
+def mount_chroot_vfs(root: Path) -> Tuple[bool, Optional[Path]]:
+    for sub in ("dev", "proc", "sys"):
+        (root / sub).mkdir(parents=True, exist_ok=True)
+    run_cmd(["mount", "--rbind", "/dev", str(root / "dev")])
+    run_cmd(["mount", "--bind", "/proc", str(root / "proc")])
+    run_cmd(["mount", "--bind", "/sys", str(root / "sys")])
+    efivars_src = Path("/sys/firmware/efi/efivars")
+    efivars_dst = root / "sys" / "firmware" / "efi" / "efivars"
+    mounted_efivars = False
+    if efivars_src.exists() and efivars_dst.exists():
+        res_efi = run_cmd(["mount", "--bind", str(efivars_src), str(efivars_dst)], check=False)
+        mounted_efivars = res_efi.returncode == 0
+    return mounted_efivars, (efivars_dst if mounted_efivars else None)
+
+
+def unmount_chroot_vfs(root: Path, efivars_dst: Optional[Path]) -> None:
+    if efivars_dst is not None:
+        run_cmd(["umount", "-l", str(efivars_dst)], check=False)
+    for sub in ("sys", "proc", "dev"):
+        run_cmd(["umount", "-l", str(root / sub)], check=False)
+
+
+def install_alpine(
+    plan: Dict[str, Any],
+    root_uuid: str,
+    efi_uuid: str,
+    root_pw: str,
+    user_pw: str,
+) -> None:
+    log_status("[4/7] Installing Alpine Linux base packages...")
+    repo = plan["repo_url"]
+    repos_dir = MOUNT_ROOT / "etc" / "apk"
+    repos_dir.mkdir(parents=True, exist_ok=True)
+    (repos_dir / "repositories").write_text(f"{repo}/main\n{repo}/community\n", encoding="utf-8")
+    live_keys = Path("/etc/apk/keys")
+    if live_keys.exists():
+        dst_keys = repos_dir / "keys"
+        dst_keys.mkdir(parents=True, exist_ok=True)
+        for k in live_keys.iterdir():
+            if k.is_file():
+                shutil.copy2(k, dst_keys / k.name)
+    run_cmd(["apk", "--root", str(MOUNT_ROOT), "--initdb", "--update-cache", "add", *plan["packages"]])
+
+    log_status("[5/7] Writing system config (fstab, hostname, network, timezone)...")
+    write_common_fstab(MOUNT_ROOT, root_uuid, efi_uuid)
+    write_common_hosts(MOUNT_ROOT, plan["hostname"])
+    net_dir = MOUNT_ROOT / "etc" / "network"
+    net_dir.mkdir(parents=True, exist_ok=True)
+    (net_dir / "interfaces").write_text(
+        "auto lo\niface lo inet loopback\n\nauto eth0\niface eth0 inet dhcp\n",
+        encoding="utf-8",
+    )
+    tz_src = MOUNT_ROOT / "usr" / "share" / "zoneinfo" / plan["timezone"]
+    if tz_src.exists():
+        shutil.copyfile(tz_src, MOUNT_ROOT / "etc" / "localtime")
+
+    _, efivars_dst = mount_chroot_vfs(MOUNT_ROOT)
+    try:
+        log_status("[6/7] Configuring users, OpenRC services, initramfs & GRUB UEFI...")
+        username = plan["username"]
+        run_cmd(["chroot", str(MOUNT_ROOT), "chpasswd"], input_text=f"root:{root_pw}\n")
+        run_cmd(["chroot", str(MOUNT_ROOT), "adduser", "-D", "-s", "/bin/sh", username])
+        run_cmd(["chroot", str(MOUNT_ROOT), "chpasswd"], input_text=f"{username}:{user_pw}\n")
+        run_cmd(["chroot", str(MOUNT_ROOT), "addgroup", username, "wheel"], check=False)
+
+        sudoers_dir = MOUNT_ROOT / "etc" / "sudoers.d"
+        sudoers_dir.mkdir(parents=True, exist_ok=True)
+        wheel_file = sudoers_dir / "wheel"
+        wheel_file.write_text("%wheel ALL=(ALL:ALL) ALL\n", encoding="utf-8")
+        os.chmod(wheel_file, 0o440)
+
+        for runlevel, svcs in (
+            ("sysinit", ["devfs", "dmesg", "mdev", "hwdrivers"]),
+            ("boot", ["networking", "hostname", "bootmisc"]),
+            ("default", ["sshd"]),
+        ):
+            for svc in svcs:
+                run_cmd(["chroot", str(MOUNT_ROOT), "rc-update", "add", svc, runlevel], check=False)
+
+        (MOUNT_ROOT / "etc" / "mkinitfs" / "mkinitfs.conf").write_text(
+            'features="ata base ide scsi usb virtio ext4 nvme"\n', encoding="utf-8"
+        )
+        kvers = [p.name for p in (MOUNT_ROOT / "lib" / "modules").iterdir() if p.is_dir()]
+        for kv in kvers:
+            run_cmd(["chroot", str(MOUNT_ROOT), "mkinitfs", kv])
+
+        run_cmd(
+            [
+                "chroot",
+                str(MOUNT_ROOT),
+                "grub-install",
+                "--target=x86_64-efi",
+                "--efi-directory=/boot/efi",
+                "--bootloader-id=JumpOS-Alpine",
+                "--removable",
+                "--recheck",
+            ]
+        )
+        run_cmd(["chroot", str(MOUNT_ROOT), "grub-mkconfig", "-o", "/boot/grub/grub.cfg"])
+    finally:
+        unmount_chroot_vfs(MOUNT_ROOT, efivars_dst)
+
+
+def install_ubuntu(
+    plan: Dict[str, Any],
+    root_uuid: str,
+    efi_uuid: str,
+    root_pw: str,
+    user_pw: str,
+) -> None:
+    release = plan.get("release") or UBUNTU_DEFAULT_RELEASE
+    mirror = plan.get("repo_url") or UBUNTU_DEFAULT_MIRROR
+    log_status(f"[4/7] Bootstrapping Ubuntu ({release}) via debootstrap from {mirror}...")
+
+    deboot_cmd = [
+        "debootstrap",
+        "--arch=amd64",
+        "--variant=minbase",
+        f"--include={','.join(UBUNTU_DEBOOTSTRAP_INCLUDE)}",
+    ]
+    keyring = Path("/usr/share/keyrings/ubuntu-archive-keyring.gpg")
+    if keyring.exists():
+        deboot_cmd.append(f"--keyring={keyring}")
+    else:
+        log_status("  Note: ubuntu-archive-keyring.gpg not present in live RAM; using --no-check-gpg for initial bootstrap (apt verifies all subsequent packages).")
+        deboot_cmd.append("--no-check-gpg")
+    deboot_cmd += [release, str(MOUNT_ROOT), mirror]
+    run_cmd(deboot_cmd)
+
+    log_status("[5/7] Writing Ubuntu config (apt sources, fstab, hostname, network, timezone)...")
+    write_common_fstab(MOUNT_ROOT, root_uuid, efi_uuid)
+    write_common_hosts(MOUNT_ROOT, plan["hostname"])
+    (MOUNT_ROOT / "etc" / "apt" / "sources.list").write_text(
+        f"deb {mirror} {release} main restricted universe multiverse\n"
+        f"deb {mirror} {release}-updates main restricted universe multiverse\n"
+        f"deb {mirror} {release}-security main restricted universe multiverse\n",
+        encoding="utf-8",
+    )
+    if Path("/etc/resolv.conf").exists():
+        resolv_dst = MOUNT_ROOT / "etc" / "resolv.conf"
+        if resolv_dst.is_symlink() or resolv_dst.exists():
+            resolv_dst.unlink()
+        shutil.copyfile("/etc/resolv.conf", resolv_dst)
+
+    net_dir = MOUNT_ROOT / "etc" / "systemd" / "network"
+    net_dir.mkdir(parents=True, exist_ok=True)
+    (net_dir / "20-wired.network").write_text(
+        "[Match]\nName=en* eth*\n\n[Network]\nDHCP=yes\n",
+        encoding="utf-8",
+    )
+
+    policy_rc = MOUNT_ROOT / "usr" / "sbin" / "policy-rc.d"
+    policy_rc.write_text("#!/bin/sh\nexit 101\n", encoding="utf-8")
+    os.chmod(policy_rc, 0o755)
+
+    _, efivars_dst = mount_chroot_vfs(MOUNT_ROOT)
+    chroot_env = dict(os.environ)
+    chroot_env["DEBIAN_FRONTEND"] = "noninteractive"
+    chroot_env["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    try:
+        log_status("[6/7] Installing Ubuntu kernel, GRUB EFI, configuring users & services...")
+        run_cmd(["chroot", str(MOUNT_ROOT), "apt-get", "update"], env=chroot_env)
+        run_cmd(
+            ["chroot", str(MOUNT_ROOT), "apt-get", "install", "-y", "--no-install-recommends", *plan["packages"]],
+            env=chroot_env,
+        )
+
+        tz = plan["timezone"]
+        run_cmd(["chroot", str(MOUNT_ROOT), "ln", "-sf", f"/usr/share/zoneinfo/{tz}", "/etc/localtime"], check=False)
+        (MOUNT_ROOT / "etc" / "timezone").write_text(tz + "\n", encoding="utf-8")
+
+        locale_gen = MOUNT_ROOT / "etc" / "locale.gen"
+        if locale_gen.exists():
+            txt = locale_gen.read_text(encoding="utf-8", errors="ignore")
+            txt = txt.replace("# en_US.UTF-8 UTF-8", "en_US.UTF-8 UTF-8")
+            locale_gen.write_text(txt, encoding="utf-8")
+            run_cmd(["chroot", str(MOUNT_ROOT), "locale-gen"], env=chroot_env, check=False)
+        (MOUNT_ROOT / "etc" / "default" / "locale").write_text("LANG=en_US.UTF-8\n", encoding="utf-8")
+
+        username = plan["username"]
+        run_cmd(["chroot", str(MOUNT_ROOT), "chpasswd"], input_text=f"root:{root_pw}\n", env=chroot_env)
+        run_cmd(["chroot", str(MOUNT_ROOT), "useradd", "-m", "-s", "/bin/bash", "-G", "sudo", username], env=chroot_env)
+        run_cmd(["chroot", str(MOUNT_ROOT), "chpasswd"], input_text=f"{username}:{user_pw}\n", env=chroot_env)
+
+        run_cmd(["chroot", str(MOUNT_ROOT), "systemctl", "enable", "systemd-networkd", "systemd-resolved", "ssh"], env=chroot_env, check=False)
+
+        run_cmd(
+            [
+                "chroot",
+                str(MOUNT_ROOT),
+                "grub-install",
+                "--target=x86_64-efi",
+                "--efi-directory=/boot/efi",
+                "--bootloader-id=JumpOS-Ubuntu",
+                "--removable",
+                "--recheck",
+            ],
+            env=chroot_env,
+        )
+        run_cmd(["chroot", str(MOUNT_ROOT), "update-grub"], env=chroot_env)
+
+        # Configure systemd-resolved stub resolver after apt finishes
+        resolv_dst = MOUNT_ROOT / "etc" / "resolv.conf"
+        if resolv_dst.exists() or resolv_dst.is_symlink():
+            resolv_dst.unlink()
+        os.symlink("/run/systemd/resolve/stub-resolv.conf", resolv_dst)
+    finally:
+        policy_rc.unlink(missing_ok=True)
+        unmount_chroot_vfs(MOUNT_ROOT, efivars_dst)
+
+
+def install_arch(
+    plan: Dict[str, Any],
+    root_uuid: str,
+    efi_uuid: str,
+    root_pw: str,
+    user_pw: str,
+) -> None:
+    bootstrap_url = plan.get("repo_url") or ARCH_BOOTSTRAP_URL
+    tarball = MOUNT_ROOT / ".arch-bootstrap.tar.zst"
+    stage_dir = MOUNT_ROOT / ".arch-stage"
+    stage_root = stage_dir / "root.x86_64"
+
+    log_status(f"[4/7] Downloading Arch Linux bootstrap tarball to target disk ({bootstrap_url})...")
+    run_cmd(["curl", "-fSL", "--retry", "3", "-o", str(tarball), bootstrap_url])
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    log_status("  Extracting bootstrap image onto target disk (zero RAM tmpfs usage)...")
+    run_cmd(["tar", "--zstd", "--numeric-owner", "-xf", str(tarball), "-C", str(stage_dir)])
+
+    stage_efivars: Optional[Path] = None
+    bound_root = False
+    bound_mnt = False
+    bound_efi = False
+    bound_run = False
+    try:
+        # Arch bootstrap requires root.x86_64 to be a mount point itself
+        run_cmd(["mount", "--bind", str(stage_root), str(stage_root)])
+        bound_root = True
+        stage_efivars_flag, stage_efivars = mount_chroot_vfs(stage_root)
+        _ = stage_efivars_flag
+        (stage_root / "run").mkdir(parents=True, exist_ok=True)
+        run_cmd(["mount", "--bind", "/run", str(stage_root / "run")])
+        bound_run = True
+        (stage_root / "mnt").mkdir(parents=True, exist_ok=True)
+        run_cmd(["mount", "--bind", str(MOUNT_ROOT), str(stage_root / "mnt")])
+        bound_mnt = True
+        (stage_root / "mnt" / "boot" / "efi").mkdir(parents=True, exist_ok=True)
+        run_cmd(["mount", "--bind", str(MOUNT_ROOT / "boot" / "efi"), str(stage_root / "mnt" / "boot" / "efi")])
+        bound_efi = True
+
+        if Path("/etc/resolv.conf").exists():
+            dst_res = stage_root / "etc" / "resolv.conf"
+            if dst_res.is_symlink() or dst_res.exists():
+                dst_res.unlink()
+            shutil.copyfile("/etc/resolv.conf", dst_res)
+
+        (stage_root / "etc" / "pacman.d" / "mirrorlist").write_text(
+            "Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch\n"
+            "Server = https://mirror.rackspace.com/archlinux/$repo/os/$arch\n",
+            encoding="utf-8",
+        )
+
+        chroot_env = dict(os.environ)
+        chroot_env["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        log_status("[5/7] Initializing pacman keyring & running pacstrap (this may take a few minutes)...")
+        run_cmd(["chroot", str(stage_root), "pacman-key", "--init"], env=chroot_env)
+        run_cmd(["chroot", str(stage_root), "pacman-key", "--populate", "archlinux"], env=chroot_env)
+        run_cmd(
+            ["chroot", str(stage_root), "pacstrap", "-K", "/mnt", *plan["packages"]],
+            env=chroot_env,
+        )
+    finally:
+        if bound_efi:
+            run_cmd(["umount", "-l", str(stage_root / "mnt" / "boot" / "efi")], check=False)
+        if bound_mnt:
+            run_cmd(["umount", "-l", str(stage_root / "mnt")], check=False)
+        if bound_run:
+            run_cmd(["umount", "-l", str(stage_root / "run")], check=False)
+        unmount_chroot_vfs(stage_root, stage_efivars)
+        if bound_root:
+            run_cmd(["umount", "-l", str(stage_root)], check=False)
+
+    # Remove bootstrap staging files from target root before generating final config
+    shutil.rmtree(stage_dir, ignore_errors=True)
+    tarball.unlink(missing_ok=True)
+
+    log_status("[6/7] Configuring Arch Linux (fstab, locale, timezone, users, NetworkManager, sshd, GRUB UEFI)...")
+    write_common_fstab(MOUNT_ROOT, root_uuid, efi_uuid)
+    write_common_hosts(MOUNT_ROOT, plan["hostname"])
+
+    _, efivars_dst = mount_chroot_vfs(MOUNT_ROOT)
+    chroot_env = dict(os.environ)
+    chroot_env["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    try:
+        tz = plan["timezone"]
+        run_cmd(["chroot", str(MOUNT_ROOT), "ln", "-sf", f"/usr/share/zoneinfo/{tz}", "/etc/localtime"], env=chroot_env, check=False)
+        locale_gen = MOUNT_ROOT / "etc" / "locale.gen"
+        if locale_gen.exists():
+            txt = locale_gen.read_text(encoding="utf-8", errors="ignore")
+            txt = txt.replace("#en_US.UTF-8 UTF-8", "en_US.UTF-8 UTF-8")
+            locale_gen.write_text(txt, encoding="utf-8")
+            run_cmd(["chroot", str(MOUNT_ROOT), "locale-gen"], env=chroot_env, check=False)
+        (MOUNT_ROOT / "etc" / "locale.conf").write_text("LANG=en_US.UTF-8\n", encoding="utf-8")
+
+        username = plan["username"]
+        run_cmd(["chroot", str(MOUNT_ROOT), "chpasswd"], input_text=f"root:{root_pw}\n", env=chroot_env)
+        run_cmd(["chroot", str(MOUNT_ROOT), "useradd", "-m", "-G", "wheel", "-s", "/bin/bash", username], env=chroot_env)
+        run_cmd(["chroot", str(MOUNT_ROOT), "chpasswd"], input_text=f"{username}:{user_pw}\n", env=chroot_env)
+
+        sudoers_dir = MOUNT_ROOT / "etc" / "sudoers.d"
+        sudoers_dir.mkdir(parents=True, exist_ok=True)
+        wheel_file = sudoers_dir / "wheel"
+        wheel_file.write_text("%wheel ALL=(ALL:ALL) ALL\n", encoding="utf-8")
+        os.chmod(wheel_file, 0o440)
+
+        run_cmd(["chroot", str(MOUNT_ROOT), "systemctl", "enable", "NetworkManager", "sshd"], env=chroot_env, check=False)
+        run_cmd(
+            [
+                "chroot",
+                str(MOUNT_ROOT),
+                "grub-install",
+                "--target=x86_64-efi",
+                "--efi-directory=/boot/efi",
+                "--bootloader-id=JumpOS-Arch",
+                "--removable",
+                "--recheck",
+            ],
+            env=chroot_env,
+        )
+        run_cmd(["chroot", str(MOUNT_ROOT), "grub-mkconfig", "-o", "/boot/grub/grub.cfg"], env=chroot_env)
+    finally:
+        unmount_chroot_vfs(MOUNT_ROOT, efivars_dst)
+
+
+def apply_plan(plan: Dict[str, Any], confirm: str, dry_run: bool = False) -> None:
+    validate_confirm(plan, confirm)
+
+    distro = (plan.get("distro") or "alpine").lower()
+    if distro not in SUPPORTED_DISTROS:
+        raise ValueError(f"Unsupported distro in plan: {distro!r}")
+
+    disk_path = plan["target_disk"]
+    p1 = plan["partitions"][0]["path"]
+    p2 = plan["partitions"][1]["path"]
+    sfdisk_script = generate_sfdisk_script(plan)
+
+    if dry_run:
+        print("=== DRY RUN (NO DISK WRITES) ===")
+        print(f"Distro      : {distro} ({plan.get('release', 'default')})")
+        print(f"Target disk : {disk_path} ({plan['target_disk_size_human']}, {plan['target_disk_model']})")
+        print(f"Confirm OK  : {confirm}")
+        print(f"Partitions  : p1={p1} ({plan['partitions'][0]['size_mb']}MiB vfat), p2={p2} (ext4)")
+        print(f"Hostname    : {plan['hostname']} | User: {plan['username']} | TZ: {plan['timezone']}")
+        print("--- sfdisk script ---")
+        print(sfdisk_script, end="")
+        print("--- packages ---")
+        print(" ".join(plan["packages"]))
+        return
+
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        raise RuntimeError("apply must be run as root.")
+
+    pwr = detect_power()
+    if pwr["has_battery"] and not pwr["on_ac"] and (pwr["battery_percent"] or 0) < 20:
+        raise RuntimeError("Battery below 20% and not on AC power. Plug in charger first.")
+
+    live_disks = {d["path"]: d for d in list_disks()}
+    live = live_disks.get(disk_path)
+    if not live:
+        raise RuntimeError(f"Target disk {disk_path} not found anymore.")
+    if live["protected"]:
+        raise RuntimeError(f"Target disk {disk_path} is protected: {', '.join(live['protection_reasons'])}")
+    if live["mounts"]:
+        raise RuntimeError(f"Target disk {disk_path} has mounted partitions: {', '.join(live['mounts'])}")
+
+    missing = check_required_tools(distro)
+    if missing:
+        raise RuntimeError(f"Missing required tools for {distro}: {', '.join(missing)}")
+
+    root_pw = os.environ.get("JUMPOS_ROOT_PASS")
+    user_pw = os.environ.get("JUMPOS_USER_PASS")
+    if root_pw is None:
+        root_pw = getpass.getpass("Set root password for new OS: ")
+        if not root_pw:
+            raise ValueError("Root password cannot be empty.")
+        if getpass.getpass("Confirm root password: ") != root_pw:
+            raise ValueError("Root passwords did not match.")
+    if user_pw is None:
+        user_pw = getpass.getpass(f"Set password for user '{plan['username']}': ")
+        if not user_pw:
+            raise ValueError("User password cannot be empty.")
+        if getpass.getpass(f"Confirm password for '{plan['username']}': ") != user_pw:
+            raise ValueError("User passwords did not match.")
+
+    try:
+        LOG_PATH.write_text("", encoding="utf-8")
+    except OSError:
+        pass
+
+    log_status(f"[1/7] Wiping signatures & writing GPT table on {disk_path}...")
+    run_cmd(["wipefs", "-a", disk_path])
+    run_cmd(["sfdisk", disk_path], input_text=sfdisk_script)
+    if shutil.which("udevadm"):
+        run_cmd(["udevadm", "settle"], check=False)
+    if shutil.which("partx"):
+        run_cmd(["partx", "-u", disk_path], check=False)
+    if shutil.which("mdev"):
+        run_cmd(["mdev", "-s"], check=False)
+    for _ in range(20):
+        if Path(p1).exists() and Path(p2).exists():
+            break
+        time.sleep(0.25)
+        if shutil.which("mdev"):
+            run_cmd(["mdev", "-s"], check=False)
+    if not (Path(p1).exists() and Path(p2).exists()):
+        raise RuntimeError(f"Partition nodes did not appear after sfdisk: {p1}, {p2}")
+
+    log_status(f"[2/7] Formatting {p1} (FAT32 EFI) and {p2} (ext4 ROOT)...")
+    run_cmd(["mkfs.vfat", "-F32", "-n", "EFI", p1])
+    run_cmd(["mkfs.ext4", "-F", "-L", "ROOT", p2])
+    efi_uuid = get_part_uuid(p1)
+    root_uuid = get_part_uuid(p2)
+
+    log_status(f"[3/7] Mounting target filesystems at {MOUNT_ROOT}...")
+    MOUNT_ROOT.mkdir(parents=True, exist_ok=True)
+    run_cmd(["mount", p2, str(MOUNT_ROOT)])
+    mounted_efi = False
+    try:
+        efi_dir = MOUNT_ROOT / "boot" / "efi"
+        efi_dir.mkdir(parents=True, exist_ok=True)
+        run_cmd(["mount", p1, str(efi_dir)])
+        mounted_efi = True
+
+        if distro == "alpine":
+            install_alpine(plan, root_uuid, efi_uuid, root_pw, user_pw)
+        elif distro == "ubuntu":
+            install_ubuntu(plan, root_uuid, efi_uuid, root_pw, user_pw)
+        elif distro == "arch":
+            install_arch(plan, root_uuid, efi_uuid, root_pw, user_pw)
+    finally:
+        log_status("[7/7] Unmounting target filesystems...")
+        if mounted_efi:
+            run_cmd(["umount", str(MOUNT_ROOT / "boot" / "efi")], check=False)
+        run_cmd(["umount", str(MOUNT_ROOT)], check=False)
+
+    log_status(f"\nDONE! {plan['os']} ({plan.get('release', '')}) installed cleanly via JumpOS.")
+    log_status(f"Disk: {disk_path} | Hostname: {plan['hostname']} | User: {plan['username']}")
+    log_status("Next step: eject the ISO (or remove USB) and run: reboot")
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(prog="jumpos-ctl", description="Safe deterministic multi-distro installer CLI for JumpOS")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("sysinfo", help="Show system info as JSON")
+    sub.add_parser("list-disks", help="List block devices with safety protection flags")
+
+    p_plan = sub.add_parser("plan", help="Generate a dry-run install plan JSON (no writes)")
+    p_plan.add_argument("--disk", required=True, help="Target disk path, e.g. /dev/sda")
+    p_plan.add_argument("--distro", choices=list(SUPPORTED_DISTROS), default="alpine", help="Target Linux distro")
+    p_plan.add_argument("--release", default="", help="Optional distro release (e.g. noble for Ubuntu)")
+    p_plan.add_argument("--hostname", default="jumpos-box")
+    p_plan.add_argument("--username", default="user")
+    p_plan.add_argument("--timezone", default="UTC")
+    p_plan.add_argument("--efi-mb", type=int, default=512)
+    p_plan.add_argument("--repo-url", default="")
+    p_plan.add_argument("--out", default="/tmp/jumpos-plan.json")
+    p_plan.add_argument("--mock-lsblk", help="Internal/testing: path to mock lsblk JSON")
+    p_plan.add_argument("--force-uefi", action="store_true", help="Testing only: assume UEFI mode")
+
+    p_apply = sub.add_parser("apply", help="Execute a saved install plan (requires --confirm <diskname>)")
+    p_apply.add_argument("--plan", required=True, help="Path to plan JSON")
+    p_apply.add_argument("--confirm", required=True, help="Exact target disk name (e.g. sda)")
+    p_apply.add_argument("--dry-run", action="store_true", help="Print actions without touching disk")
+
+    args = parser.parse_args(argv)
+
+    try:
+        if args.cmd == "sysinfo":
+            print(json.dumps(get_sysinfo(), indent=2))
+            return 0
+
+        if args.cmd == "list-disks":
+            print(json.dumps(list_disks(), indent=2))
+            return 0
+
+        if args.cmd == "plan":
+            if args.mock_lsblk:
+                disks = classify_disks(json.loads(Path(args.mock_lsblk).read_text(encoding="utf-8")))
+            else:
+                disks = list_disks()
+            match = next((d for d in disks if d["path"] == args.disk or d["name"] == args.disk), None)
+            if not match:
+                raise ValueError(f"Disk {args.disk!r} not found. Run 'jumpos-ctl list-disks' first.")
+            boot_mode = "UEFI" if (args.force_uefi or Path("/sys/firmware/efi").exists()) else "BIOS"
+            repo = args.repo_url or (
+                detect_default_alpine_repo()
+                if args.distro == "alpine"
+                else UBUNTU_DEFAULT_MIRROR
+                if args.distro == "ubuntu"
+                else ARCH_BOOTSTRAP_URL
+            )
+            plan = build_plan(
+                disk_entry=match,
+                hostname=args.hostname,
+                username=args.username,
+                timezone=args.timezone,
+                efi_mb=args.efi_mb,
+                boot_mode=boot_mode,
+                repo_url=repo,
+                distro=args.distro,
+                release=args.release,
+            )
+            out_path = Path(args.out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
+            print(json.dumps(plan, indent=2))
+            print(f"\nPlan saved to {out_path}", file=sys.stderr)
+            print(f"To apply, confirm exact disk name: --confirm {plan['confirm_token']}", file=sys.stderr)
+            return 0
+
+        if args.cmd == "apply":
+            plan = json.loads(Path(args.plan).read_text(encoding="utf-8"))
+            apply_plan(plan, confirm=args.confirm, dry_run=args.dry_run)
+            return 0
+
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or exc.stdout or "").strip()[-1500:]
+        msg = f"ERROR: Command failed ({exc.returncode}): {' '.join(exc.cmd)}"
+        if detail:
+            msg += f"\n{detail}"
+        if args.cmd == "apply":
+            log_status(msg, is_error=True)
+        else:
+            print(msg, file=sys.stderr)
+        return 1
+    except Exception as exc:
+        if args.cmd == "apply":
+            log_status(f"ERROR: {exc}", is_error=True)
+        else:
+            print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

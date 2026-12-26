@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Build artifacts & large binaries
+win-launcher/build/
+win-launcher/dist/
+win-launcher/*.spec
+*.iso
+*.exe
+*.img
+*.squashfs
+*.apkovl.tar.gz
+SHA256SUMS
+releases/
+
+# Secrets & local environment
+.env
+.env.*
+*.key
+*.pem
+
+# OS / editor clutter
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

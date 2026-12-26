@@ -1,0 +1,10 @@
+* text=auto
+*.sh text eol=lf
+*.py text eol=lf
+bin/jumpos-ctl text eol=lf
+iso-build/jumpos-menu text eol=lf
+iso-build/jumpos-wifi-setup text eol=lf
+*.ps1 text eol=crlf
+*.mp4 binary
+*.gif binary
+*.png binary

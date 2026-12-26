@@ -1,0 +1,138 @@
+#!/bin/sh
+# JumpOS interactive launcher menu (auto-started on tty1)
+set -u
+
+JUMPOS_DIR="/opt/jumpos"
+OPENCODE_DEFAULT_MODEL="${OPENCODE_DEFAULT_MODEL:-opencode/deepseek-v4.1-flash-free}"
+AUTO_MODE=0
+if [ "${1:-}" = "--auto" ]; then
+    AUTO_MODE=1
+fi
+
+check_online() {
+    ping -c 1 -W 2 1.1.1.1 >/dev/null 2>&1 || ping -c 1 -W 2 192.168.122.1 >/dev/null 2>&1
+}
+
+has_wifi() {
+    for d in /sys/class/net/*; do
+        if [ -d "$d/wireless" ] || [ -d "$d/phy80211" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+wait_for_lan() {
+    if check_online; then
+        return 0
+    fi
+    echo "Waiting for Ethernet DHCP..."
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+        sleep 1
+        if check_online; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+ensure_online_repos() {
+    ALPINE_VER="$(cut -d. -f1-2 /etc/alpine-release 2>/dev/null || echo 3.25)"
+    REPO_BASE="https://dl-cdn.alpinelinux.org/alpine/v${ALPINE_VER}"
+    touch /etc/apk/repositories
+    if ! grep -qE "^https?://.*/main/?$" /etc/apk/repositories 2>/dev/null; then
+        echo "${REPO_BASE}/main" >> /etc/apk/repositories
+    fi
+    if ! grep -qE "^https?://.*/community/?$" /etc/apk/repositories 2>/dev/null; then
+        echo "${REPO_BASE}/community" >> /etc/apk/repositories
+    fi
+}
+
+launch_opencode_free() {
+    if ! check_online; then
+        echo "Internet access is required to download OpenCode Free."
+        if has_wifi; then
+            /usr/local/bin/jumpos-wifi-setup || true
+        fi
+        if ! check_online; then
+            echo "Still offline. Returning to menu."
+            return 1
+        fi
+    fi
+    echo ""
+    echo "[OpenCode] Installing OpenCode (native musl, ~260 MiB RAM/tmpfs)..."
+    ensure_online_repos
+    if [ ! -x /root/.opencode/bin/opencode ]; then
+        curl -fsSL https://opencode.ai/install | bash || {
+            echo "OpenCode installation failed. Returning to menu."
+            return 1
+        }
+    fi
+    export PATH="/root/.opencode/bin:${PATH}"
+    mkdir -p /root/.config/opencode
+    cp "${JUMPOS_DIR}/PROMPT.md" /root/.config/opencode/AGENTS.md
+    cp "${JUMPOS_DIR}/PROMPT.md" "${JUMPOS_DIR}/AGENTS.md"
+    echo "[OpenCode] Loaded PROMPT.md -> AGENTS.md."
+    echo "[OpenCode] Note: OpenCode exposes a general bash tool. Prefer jumpos-agent for strict tool sandboxing."
+    cd "${JUMPOS_DIR}"
+    exec /root/.opencode/bin/opencode \
+        --prompt "Hello! Please inspect this system and list available disks using jumpos-ctl, then ask me which disk I want to install Alpine Linux onto." \
+        -m "${OPENCODE_DEFAULT_MODEL}"
+}
+
+print_banner() {
+    BOOT_MODE="BIOS"
+    [ -d /sys/firmware/efi ] && BOOT_MODE="UEFI"
+    RAM_MODE="media-backed"
+    [ -f /run/jumpos-ram-mode ] && RAM_MODE="100% RAM (boot media detached)"
+    NET_STATUS="OFFLINE"
+    check_online && NET_STATUS="ONLINE"
+    IPS="$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $2":"$4}' | tr '\n' ' ')"
+    [ -z "$IPS" ] && IPS="(no IP)"
+    echo ""
+    echo "========================================================="
+    echo "  JumpOS v0.1 - AI-Assisted Safe OS Installer (Live RAM)"
+    echo "========================================================="
+    echo "  Boot mode : ${BOOT_MODE} | ${RAM_MODE}"
+    echo "  Network   : ${NET_STATUS} | ${IPS}"
+    echo "  Tools     : jumpos-ctl | jumpos-agent | jumpos-wifi-setup"
+    echo "========================================================="
+}
+
+if [ "$AUTO_MODE" = "1" ]; then
+    echo "Starting JumpOS v0.1..."
+    if ! wait_for_lan; then
+        echo "No internet connection detected over Ethernet."
+        if has_wifi; then
+            /usr/local/bin/jumpos-wifi-setup || true
+        fi
+    fi
+fi
+
+while true; do
+    print_banner
+    echo ""
+    echo "Select mode:"
+    echo "  [1] jumpos-agent  (Recommended: lightweight Python stdlib, API key required)"
+    echo "  [2] OpenCode Free (No API key needed, native musl, ~260 MiB RAM/tmpfs)"
+    echo "  [3] Drop to shell (run 'jumpos-menu' to reopen, 'jumpos-wifi-setup' for Wi-Fi)"
+    echo ""
+    printf "Choice [1-3] (default 1): "
+    read -r CHOICE || CHOICE="3"
+    CHOICE="${CHOICE:-1}"
+    case "$CHOICE" in
+        1)
+            jumpos-agent || echo "jumpos-agent exited with status $?."
+            ;;
+        2)
+            launch_opencode_free || true
+            ;;
+        3)
+            echo "Exited to shell. Run 'jumpos-menu' anytime to return."
+            exit 0
+            ;;
+        *)
+            echo "Invalid choice: ${CHOICE}"
+            ;;
+    esac
+done
